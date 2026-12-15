@@ -1,0 +1,6 @@
+{
+  "name": "Curriculum Quality Monitoring",
+  "description": "Internal university executive dashboard foundation for monitoring curriculum quality across University, Faculty, and Curriculum levels (Module 1 — Foundation & UI Design with local demo data).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

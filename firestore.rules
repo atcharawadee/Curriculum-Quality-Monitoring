@@ -1,0 +1,2884 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 1 / Global Safety Net: Default Deny for every unspecified path
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ==================== GLOBAL HELPER PRIMITIVES ====================
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn()
+        && request.auth.token.email is string
+        && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidCompositeId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 180
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidLongCompositeId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 240
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidYearId(yearId) {
+      return yearId is string
+        && yearId.size() == 4
+        && yearId.matches('^[0-9]{4}$');
+    }
+
+    function isValidYearNumber(yr) {
+      return yr is int && yr >= 2500 && yr <= 2700;
+    }
+
+    function isValidEmail(email) {
+      return email is string
+        && email.size() >= 3
+        && email.size() <= 254
+        && email.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$');
+    }
+
+    function isValidRole(role) {
+      return role in [
+        'universityExecutive',
+        'facultyExecutive',
+        'curriculumExecutive',
+        'admin'
+      ];
+    }
+
+    function isValidScopeArray(arr, maxSize) {
+      return arr is list
+        && arr.size() <= maxSize
+        && (
+          arr.size() == 0
+          || (arr[0] is string && arr[0].size() >= 1 && arr[0].size() <= 64)
+        );
+    }
+
+    function isRoleScopeConsistent(data) {
+      return (
+          data.role == 'facultyExecutive'
+            ? (data.facultyIds.size() >= 1 && !('ALL' in data.facultyIds))
+            : true
+        )
+        && (
+          data.role == 'curriculumExecutive'
+            ? (data.curriculumIds.size() >= 1 && !('ALL' in data.curriculumIds))
+            : true
+        );
+    }
+
+    function isValidOptionalString(data, fieldName, maxSize) {
+      return !(fieldName in data)
+        || data[fieldName] == null
+        || (data[fieldName] is string && data[fieldName].size() <= maxSize);
+    }
+
+    function isValidOptionalTimestamp(data, fieldName) {
+      return !(fieldName in data)
+        || data[fieldName] == null
+        || data[fieldName] is timestamp;
+    }
+
+    // Bootstrapped project owner admin (strictly requires verified email)
+    function isBootstrappedAdmin() {
+      return isVerifiedUser()
+        && request.auth.token.email == 'atcharawadee.j@bu.ac.th';
+    }
+
+    function getUserDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function hasActiveUserDoc() {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && getUserDoc().isActive == true;
+    }
+
+    function isStoredActiveAdmin() {
+      return hasActiveUserDoc() && getUserDoc().role == 'admin';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || isStoredActiveAdmin();
+    }
+
+    function isActiveUniversityExecutive() {
+      return hasActiveUserDoc() && getUserDoc().role == 'universityExecutive';
+    }
+
+    function canReadFaculty(facultyId) {
+      return isAdmin()
+        || isActiveUniversityExecutive()
+        || (
+          hasActiveUserDoc()
+          && getUserDoc().role == 'facultyExecutive'
+          && facultyId in getUserDoc().facultyIds
+        );
+    }
+
+    function canReadCurriculum(curriculumId, facultyId) {
+      return canReadFaculty(facultyId)
+        || (
+          hasActiveUserDoc()
+          && getUserDoc().role == 'curriculumExecutive'
+          && curriculumId in getUserDoc().curriculumIds
+        );
+    }
+
+    // Whole-Year Closure Gate: checks parent academicYears/{academicYearId}
+    function isAcademicYearWritable(academicYearId) {
+      return isValidYearId(academicYearId)
+        && exists(/databases/$(database)/documents/academicYears/$(academicYearId))
+        && get(/databases/$(database)/documents/academicYears/$(academicYearId)).data.status in ['Open', 'Reopened'];
+    }
+
+    function isFacultyActiveInYear(facultyId, academicYearId) {
+      return exists(/databases/$(database)/documents/facultyYearRecords/$(facultyId + '_' + academicYearId))
+        && get(/databases/$(database)/documents/facultyYearRecords/$(facultyId + '_' + academicYearId)).data.isActive == true;
+    }
+
+    function isCurriculumActiveInYear(curriculumId, academicYearId, expectedFacultyId) {
+      return exists(/databases/$(database)/documents/curriculumYearRecords/$(curriculumId + '_' + academicYearId))
+        && get(/databases/$(database)/documents/curriculumYearRecords/$(curriculumId + '_' + academicYearId)).data.isActive == true
+        && get(/databases/$(database)/documents/curriculumYearRecords/$(curriculumId + '_' + academicYearId)).data.facultyId == expectedFacultyId;
+    }
+
+    // ==================== ENTITY VALIDATION BLUEPRINTS ====================
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'email', 'displayName', 'role', 'facultyIds', 'curriculumIds',
+          'isActive', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'photoURL', 'role', 'facultyIds',
+          'curriculumIds', 'isActive', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ])
+        && data.uid is string
+        && data.uid == userId
+        && isValidId(data.uid)
+        && isValidEmail(data.email)
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 120
+        && isValidOptionalString(data, 'photoURL', 500)
+        && data.role is string
+        && isValidRole(data.role)
+        && isValidScopeArray(data.facultyIds, 20)
+        && isValidScopeArray(data.curriculumIds, 50)
+        && isRoleScopeConsistent(data)
+        && data.isActive is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && isValidOptionalString(data, 'createdBy', 128)
+        && isValidOptionalString(data, 'updatedBy', 128);
+    }
+
+    function isValidAcademicYear(data, yearId) {
+      return data.keys().hasAll([
+          'academicYearId', 'year', 'name', 'status',
+          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'academicYearId', 'year', 'name', 'status',
+          'createdAt', 'createdBy', 'updatedAt', 'updatedBy',
+          'closedAt', 'closedBy', 'reopenedAt', 'reopenedBy', 'reopenReason'
+        ])
+        && data.academicYearId == yearId
+        && isValidYearId(data.academicYearId)
+        && isValidYearNumber(data.year)
+        && string(data.year) == data.academicYearId
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 120
+        && data.status is string
+        && data.status in ['Open', 'Closed', 'Reopened']
+        && data.createdAt is timestamp
+        && data.createdBy is string && data.createdBy.size() <= 128
+        && data.updatedAt is timestamp
+        && data.updatedBy is string && data.updatedBy.size() <= 128
+        && isValidOptionalTimestamp(data, 'closedAt')
+        && isValidOptionalString(data, 'closedBy', 128)
+        && isValidOptionalTimestamp(data, 'reopenedAt')
+        && isValidOptionalString(data, 'reopenedBy', 128)
+        && isValidOptionalString(data, 'reopenReason', 500);
+    }
+
+    function isValidFacultyMaster(data, facultyId) {
+      return data.keys().hasAll([
+          'facultyId', 'facultyCode', 'facultyNameTH', 'facultyNameEN',
+          'description', 'isActive', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'facultyId', 'facultyCode', 'facultyNameTH', 'facultyNameEN',
+          'description', 'isActive', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.facultyId == facultyId
+        && isValidId(data.facultyId)
+        && isValidId(data.facultyCode)
+        && data.facultyCode.size() <= 32
+        && data.facultyNameTH is string
+        && data.facultyNameTH.size() >= 1
+        && data.facultyNameTH.size() <= 200
+        && data.facultyNameEN is string
+        && data.facultyNameEN.size() <= 200
+        && data.description is string
+        && data.description.size() <= 1000
+        && data.isActive is bool
+        && data.createdAt is timestamp
+        && data.createdBy is string && data.createdBy.size() <= 128
+        && data.updatedAt is timestamp
+        && data.updatedBy is string && data.updatedBy.size() <= 128;
+    }
+
+    function isValidFacultyYearRecord(data, recordId) {
+      return data.keys().hasAll([
+          'facultyYearRecordId', 'facultyId', 'academicYearId', 'year',
+          'facultyCode', 'facultyNameTH', 'facultyNameEN', 'description',
+          'isActive', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'facultyYearRecordId', 'facultyId', 'academicYearId', 'year',
+          'facultyCode', 'facultyNameTH', 'facultyNameEN', 'description',
+          'isActive', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.facultyYearRecordId == recordId
+        && isValidId(data.facultyYearRecordId)
+        && isValidId(data.facultyId)
+        && isValidYearId(data.academicYearId)
+        && data.facultyYearRecordId == data.facultyId + '_' + data.academicYearId
+        && isValidYearNumber(data.year)
+        && string(data.year) == data.academicYearId
+        && isValidId(data.facultyCode)
+        && data.facultyCode.size() <= 32
+        && data.facultyNameTH is string
+        && data.facultyNameTH.size() >= 1
+        && data.facultyNameTH.size() <= 200
+        && data.facultyNameEN is string
+        && data.facultyNameEN.size() <= 200
+        && data.description is string
+        && data.description.size() <= 1000
+        && data.isActive is bool
+        && data.createdAt is timestamp
+        && data.createdBy is string && data.createdBy.size() <= 128
+        && data.updatedAt is timestamp
+        && data.updatedBy is string && data.updatedBy.size() <= 128;
+    }
+
+    function isValidCurriculumMaster(data, curriculumId) {
+      return data.keys().hasAll([
+          'curriculumId', 'curriculumCode', 'curriculumNameTH', 'curriculumNameEN',
+          'degreeLevel', 'programType', 'facultyId', 'description',
+          'isActive', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'curriculumId', 'curriculumCode', 'curriculumNameTH', 'curriculumNameEN',
+          'degreeLevel', 'programType', 'facultyId', 'description',
+          'isActive', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.curriculumId == curriculumId
+        && isValidId(data.curriculumId)
+        && isValidId(data.curriculumCode)
+        && data.curriculumCode.size() <= 32
+        && data.curriculumNameTH is string
+        && data.curriculumNameTH.size() >= 1
+        && data.curriculumNameTH.size() <= 250
+        && data.curriculumNameEN is string
+        && data.curriculumNameEN.size() <= 250
+        && data.degreeLevel is string
+        && data.degreeLevel.size() >= 1
+        && data.degreeLevel.size() <= 80
+        && data.programType is string
+        && data.programType.size() >= 1
+        && data.programType.size() <= 80
+        && isValidId(data.facultyId)
+        && data.description is string
+        && data.description.size() <= 1000
+        && data.isActive is bool
+        && data.createdAt is timestamp
+        && data.createdBy is string && data.createdBy.size() <= 128
+        && data.updatedAt is timestamp
+        && data.updatedBy is string && data.updatedBy.size() <= 128;
+    }
+
+    function isValidCurriculumYearRecord(data, recordId) {
+      return data.keys().hasAll([
+          'curriculumYearRecordId', 'curriculumId', 'academicYearId', 'year',
+          'curriculumCode', 'curriculumNameTH', 'curriculumNameEN', 'facultyId',
+          'degreeLevel', 'programType', 'description',
+          'isActive', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'curriculumYearRecordId', 'curriculumId', 'academicYearId', 'year',
+          'curriculumCode', 'curriculumNameTH', 'curriculumNameEN', 'facultyId',
+          'degreeLevel', 'programType', 'description',
+          'isActive', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.curriculumYearRecordId == recordId
+        && isValidId(data.curriculumYearRecordId)
+        && isValidId(data.curriculumId)
+        && isValidYearId(data.academicYearId)
+        && data.curriculumYearRecordId == data.curriculumId + '_' + data.academicYearId
+        && isValidYearNumber(data.year)
+        && string(data.year) == data.academicYearId
+        && isValidId(data.curriculumCode)
+        && data.curriculumCode.size() <= 32
+        && data.curriculumNameTH is string
+        && data.curriculumNameTH.size() >= 1
+        && data.curriculumNameTH.size() <= 250
+        && data.curriculumNameEN is string
+        && data.curriculumNameEN.size() <= 250
+        && isValidId(data.facultyId)
+        && data.degreeLevel is string
+        && data.degreeLevel.size() >= 1
+        && data.degreeLevel.size() <= 80
+        && data.programType is string
+        && data.programType.size() >= 1
+        && data.programType.size() <= 80
+        && data.description is string
+        && data.description.size() <= 1000
+        && data.isActive is bool
+        && data.createdAt is timestamp
+        && data.createdBy is string && data.createdBy.size() <= 128
+        && data.updatedAt is timestamp
+        && data.updatedBy is string && data.updatedBy.size() <= 128;
+    }
+
+    function isValidInstructorMaster(data, instructorId) {
+      return data.keys().hasAll([
+          'instructorId', 'instructorCode', 'prefix', 'firstNameTH', 'lastNameTH',
+          'firstNameEN', 'lastNameEN', 'gender', 'highestDegree', 'academicPosition',
+          'employmentStatus', 'isActive', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'instructorId', 'instructorCode', 'prefix', 'firstNameTH', 'lastNameTH',
+          'firstNameEN', 'lastNameEN', 'gender', 'highestDegree', 'academicPosition',
+          'employmentStatus', 'isActive', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.instructorId == instructorId
+        && isValidId(data.instructorId)
+        && isValidId(data.instructorCode)
+        && data.instructorCode.size() <= 32
+        && data.prefix is string && data.prefix.size() <= 40
+        && data.firstNameTH is string && data.firstNameTH.size() >= 1 && data.firstNameTH.size() <= 100
+        && data.lastNameTH is string && data.lastNameTH.size() >= 1 && data.lastNameTH.size() <= 100
+        && data.firstNameEN is string && data.firstNameEN.size() <= 100
+        && data.lastNameEN is string && data.lastNameEN.size() <= 100
+        && data.gender is string && data.gender.size() <= 40
+        && data.highestDegree is string && data.highestDegree.size() >= 1 && data.highestDegree.size() <= 80
+        && data.academicPosition is string && data.academicPosition.size() >= 1 && data.academicPosition.size() <= 100
+        && data.employmentStatus is string && data.employmentStatus.size() >= 1 && data.employmentStatus.size() <= 80
+        && data.isActive is bool
+        && data.createdAt is timestamp
+        && data.createdBy is string && data.createdBy.size() <= 128
+        && data.updatedAt is timestamp
+        && data.updatedBy is string && data.updatedBy.size() <= 128;
+    }
+
+    function isValidInstructorYearRecord(data, recordId) {
+      return data.keys().hasAll([
+          'instructorYearRecordId', 'instructorId', 'academicYearId', 'year',
+          'highestDegree', 'academicPosition', 'employmentStatus',
+          'isActive', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'instructorYearRecordId', 'instructorId', 'academicYearId', 'year',
+          'highestDegree', 'academicPosition', 'employmentStatus',
+          'isActive', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.instructorYearRecordId == recordId
+        && isValidId(data.instructorYearRecordId)
+        && isValidId(data.instructorId)
+        && isValidYearId(data.academicYearId)
+        && data.instructorYearRecordId == data.instructorId + '_' + data.academicYearId
+        && isValidYearNumber(data.year)
+        && string(data.year) == data.academicYearId
+        && data.highestDegree is string && data.highestDegree.size() >= 1 && data.highestDegree.size() <= 80
+        && data.academicPosition is string && data.academicPosition.size() >= 1 && data.academicPosition.size() <= 100
+        && data.employmentStatus is string && data.employmentStatus.size() >= 1 && data.employmentStatus.size() <= 80
+        && data.isActive is bool
+        && data.createdAt is timestamp
+        && data.createdBy is string && data.createdBy.size() <= 128
+        && data.updatedAt is timestamp
+        && data.updatedBy is string && data.updatedBy.size() <= 128;
+    }
+
+    function isValidInstructorAssignment(data, assignmentId) {
+      return data.keys().hasAll([
+          'assignmentId', 'academicYearId', 'year', 'facultyId',
+          'curriculumId', 'instructorId', 'assignmentType', 'note',
+          'isActive', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'assignmentId', 'academicYearId', 'year', 'facultyId',
+          'curriculumId', 'instructorId', 'assignmentType', 'note',
+          'isActive', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.assignmentId == assignmentId
+        && isValidId(data.assignmentId)
+        && isValidYearId(data.academicYearId)
+        && isValidYearNumber(data.year)
+        && string(data.year) == data.academicYearId
+        && isValidId(data.facultyId)
+        && isValidId(data.curriculumId)
+        && isValidId(data.instructorId)
+        && data.assignmentType is string
+        && data.assignmentType in [
+          'curriculumResponsible',
+          'curriculumLecturer',
+          'courseInstructor'
+        ]
+        && (
+          data.assignmentType != 'curriculumResponsible'
+          || data.assignmentId == data.academicYearId + '_' + data.curriculumId + '_' + data.instructorId + '_responsible'
+        )
+        && data.note is string && data.note.size() <= 300
+        && data.isActive is bool
+        && data.createdAt is timestamp
+        && data.createdBy is string && data.createdBy.size() <= 128
+        && data.updatedAt is timestamp
+        && data.updatedBy is string && data.updatedBy.size() <= 128;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll([
+          'action', 'actorUid', 'actorEmail', 'summary', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'action', 'actorUid', 'actorEmail', 'targetUid', 'entityType',
+          'entityId', 'academicYearId', 'summary', 'oldValue', 'newValue',
+          'reason', 'createdAt'
+        ])
+        && data.action is string
+        && data.action in [
+          'USER_CREATED', 'USER_UPDATED', 'USER_ACTIVATED', 'USER_DEACTIVATED',
+          'CREATE', 'UPDATE', 'DEACTIVATE', 'REACTIVATE', 'CLOSE_YEAR', 'REOPEN_YEAR',
+          'SETTINGS_UPDATED', 'ROLE_PERMISSION_UPDATED', 'BACKUP_CREATED',
+          'RESTORE_EXECUTED', 'REPORT_EXPORTED', 'INTEGRITY_CHECK_RUN', 'USER_ROLE_ASSIGNED'
+        ]
+        && isValidId(data.actorUid)
+        && data.actorUid == request.auth.uid
+        && isValidEmail(data.actorEmail)
+        && isValidOptionalString(data, 'targetUid', 128)
+        && isValidOptionalString(data, 'entityType', 64)
+        && isValidOptionalString(data, 'entityId', 128)
+        && isValidOptionalString(data, 'academicYearId', 16)
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 300
+        && isValidOptionalString(data, 'oldValue', 2000)
+        && isValidOptionalString(data, 'newValue', 2000)
+        && isValidOptionalString(data, 'reason', 500)
+        && data.createdAt is timestamp;
+    }
+
+    // ==================== MODULE 4 VALIDATION BLUEPRINTS ====================
+
+    function isValidCalculationMethod(method) {
+      return method is string
+        && method in [
+          'Sum', 'Count', 'Average', 'Percentage', 'Ratio', 'Manual', 'CustomFormula'
+        ];
+    }
+
+    function isValidEvaluationDirection(dir) {
+      return dir is string
+        && dir in ['HIGHER_IS_BETTER', 'LOWER_IS_BETTER', 'EXACT_MATCH'];
+    }
+
+    function isValidEntityStatus(status) {
+      return status is string && status in ['active', 'inactive'];
+    }
+
+    function isValidApplicableLevels(levels) {
+      return levels is list
+        && levels.size() >= 1
+        && levels.size() <= 3
+        && levels.hasOnly(['UNIVERSITY', 'FACULTY', 'CURRICULUM']);
+    }
+
+    function isValidTargetValue(val) {
+      return (val is int || val is float || val is bool)
+        || (val is string && val.size() >= 1 && val.size() <= 200);
+    }
+
+    function canReadIndicatorTarget(data) {
+      return isAdmin()
+        || (data.level == 'UNIVERSITY' && isActiveUniversityExecutive())
+        || (data.level == 'FACULTY' && data.facultyId is string && canReadFaculty(data.facultyId))
+        || (
+          data.level == 'CURRICULUM'
+          && data.facultyId is string
+          && data.curriculumId is string
+          && canReadCurriculum(data.curriculumId, data.facultyId)
+        );
+    }
+
+    function isValidIndicatorCategory(data, categoryId) {
+      return data.keys().hasAll([
+          'categoryId', 'name', 'description', 'sortOrder', 'isActive',
+          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'categoryId', 'name', 'description', 'sortOrder', 'isActive',
+          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.categoryId == categoryId
+        && isValidId(data.categoryId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.description is string && data.description.size() <= 500
+        && data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 9999
+        && data.isActive is bool
+        && data.createdAt is timestamp
+        && data.createdBy is string && data.createdBy.size() <= 128
+        && data.updatedAt is timestamp
+        && data.updatedBy is string && data.updatedBy.size() <= 128;
+    }
+
+    function isValidIndicatorUnit(data, unitId) {
+      return data.keys().hasAll([
+          'unitId', 'name', 'symbol', 'isActive',
+          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'unitId', 'name', 'symbol', 'isActive',
+          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.unitId == unitId
+        && isValidId(data.unitId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 60
+        && data.symbol is string && data.symbol.size() <= 30
+        && data.isActive is bool
+        && data.createdAt is timestamp
+        && data.createdBy is string && data.createdBy.size() <= 128
+        && data.updatedAt is timestamp
+        && data.updatedBy is string && data.updatedBy.size() <= 128;
+    }
+
+    function isValidIndicator(data, indicatorId) {
+      return data.keys().hasAll([
+          'indicatorId', 'indicatorCode', 'indicatorName', 'indicatorNameEn',
+          'description', 'categoryId', 'category', 'dataType', 'unitId', 'unit',
+          'calculationMethod', 'formula', 'numeratorLabel', 'denominatorLabel',
+          'direction', 'applicableLevels', 'status', 'sortOrder',
+          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'indicatorId', 'indicatorCode', 'indicatorName', 'indicatorNameEn',
+          'description', 'categoryId', 'category', 'dataType', 'unitId', 'unit',
+          'calculationMethod', 'formula', 'numeratorLabel', 'denominatorLabel',
+          'direction', 'applicableLevels', 'status', 'sortOrder',
+          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.indicatorId == indicatorId
+        && isValidId(data.indicatorId)
+        && isValidId(data.indicatorCode) && data.indicatorCode.size() <= 32
+        && data.indicatorName is string && data.indicatorName.size() >= 1 && data.indicatorName.size() <= 250
+        && data.indicatorNameEn is string && data.indicatorNameEn.size() <= 250
+        && data.description is string && data.description.size() <= 1000
+        && data.categoryId is string && data.categoryId.size() >= 1 && data.categoryId.size() <= 64
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 120
+        && data.dataType is string && data.dataType.size() >= 1 && data.dataType.size() <= 60
+        && data.unitId is string && data.unitId.size() >= 1 && data.unitId.size() <= 64
+        && data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 60
+        && isValidCalculationMethod(data.calculationMethod)
+        && data.formula is string && data.formula.size() <= 300
+        && data.numeratorLabel is string && data.numeratorLabel.size() <= 150
+        && data.denominatorLabel is string && data.denominatorLabel.size() <= 150
+        && isValidEvaluationDirection(data.direction)
+        && isValidApplicableLevels(data.applicableLevels)
+        && isValidEntityStatus(data.status)
+        && data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 9999
+        && data.createdAt is timestamp
+        && data.createdBy is string && data.createdBy.size() <= 128
+        && data.updatedAt is timestamp
+        && data.updatedBy is string && data.updatedBy.size() <= 128;
+    }
+
+    function isValidIndicatorEvaluationRule(data, ruleId) {
+      return data.keys().hasAll([
+          'ruleId', 'indicatorId', 'direction', 'calculationMethod', 'formula',
+          'numeratorLabel', 'denominatorLabel', 'description', 'isActive',
+          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'ruleId', 'indicatorId', 'direction', 'calculationMethod', 'formula',
+          'numeratorLabel', 'denominatorLabel', 'description', 'isActive',
+          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.ruleId == ruleId
+        && data.indicatorId == ruleId
+        && isValidId(data.ruleId)
+        && isValidEvaluationDirection(data.direction)
+        && isValidCalculationMethod(data.calculationMethod)
+        && data.formula is string && data.formula.size() <= 300
+        && data.numeratorLabel is string && data.numeratorLabel.size() <= 150
+        && data.denominatorLabel is string && data.denominatorLabel.size() <= 150
+        && data.description is string && data.description.size() <= 1000
+        && data.isActive is bool
+        && data.createdAt is timestamp
+        && data.createdBy is string && data.createdBy.size() <= 128
+        && data.updatedAt is timestamp
+        && data.updatedBy is string && data.updatedBy.size() <= 128;
+    }
+
+    function isValidIndicatorTarget(data, targetId) {
+      return data.keys().hasAll([
+          'targetId', 'academicYearId', 'academicYearBE', 'level',
+          'facultyId', 'curriculumId', 'indicatorId', 'targetValue',
+          'unitId', 'unitName', 'note', 'status',
+          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'targetId', 'academicYearId', 'academicYearBE', 'level',
+          'facultyId', 'curriculumId', 'indicatorId', 'targetValue',
+          'unitId', 'unitName', 'note', 'status',
+          'createdAt', 'createdBy', 'updatedAt', 'updatedBy'
+        ])
+        && data.targetId == targetId
+        && isValidId(data.targetId)
+        && isValidYearId(data.academicYearId)
+        && isValidYearNumber(data.academicYearBE)
+        && string(data.academicYearBE) == data.academicYearId
+        && isValidId(data.indicatorId)
+        && isValidTargetValue(data.targetValue)
+        && data.unitId is string && data.unitId.size() >= 1 && data.unitId.size() <= 64
+        && data.unitName is string && data.unitName.size() >= 1 && data.unitName.size() <= 60
+        && data.note is string && data.note.size() <= 500
+        && isValidEntityStatus(data.status)
+        && (
+          (
+            data.level == 'UNIVERSITY'
+            && data.facultyId == null
+            && data.curriculumId == null
+            && data.targetId == 'TGT_' + data.academicYearId + '_UNIVERSITY_' + data.indicatorId
+          )
+          || (
+            data.level == 'FACULTY'
+            && data.facultyId is string && isValidId(data.facultyId)
+            && data.curriculumId == null
+            && data.targetId == 'TGT_' + data.academicYearId + '_FACULTY_' + data.facultyId + '_' + data.indicatorId
+          )
+          || (
+            data.level == 'CURRICULUM'
+            && data.facultyId is string && isValidId(data.facultyId)
+            && data.curriculumId is string && isValidId(data.curriculumId)
+            && data.targetId == 'TGT_' + data.academicYearId + '_CURRICULUM_' + data.facultyId + '_' + data.curriculumId + '_' + data.indicatorId
+          )
+        )
+        && data.createdAt is timestamp
+        && data.createdBy is string && data.createdBy.size() <= 128
+        && data.updatedAt is timestamp
+        && data.updatedBy is string && data.updatedBy.size() <= 128;
+    }
+
+    function isValidIndicatorChangeLog(data) {
+      return data.keys().hasAll([
+          'action', 'entityType', 'entityId', 'actorUid', 'actorEmail',
+          'summary', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'action', 'entityType', 'entityId', 'indicatorId', 'academicYearId',
+          'level', 'actorUid', 'actorEmail', 'summary', 'oldValue', 'newValue',
+          'createdAt'
+        ])
+        && data.action is string
+        && data.action in [
+          'CREATE_INDICATOR', 'UPDATE_INDICATOR', 'ACTIVATE_INDICATOR', 'DEACTIVATE_INDICATOR',
+          'CREATE_TARGET', 'UPDATE_TARGET', 'DELETE_TARGET', 'UPDATE_EVALUATION_RULE',
+          'CREATE_CATEGORY', 'CREATE_UNIT'
+        ]
+        && data.entityType is string
+        && data.entityType in [
+          'indicator', 'indicator_target', 'indicator_evaluation_rule',
+          'indicator_category', 'indicator_unit'
+        ]
+        && isValidId(data.entityId)
+        && isValidOptionalString(data, 'indicatorId', 64)
+        && isValidOptionalString(data, 'academicYearId', 16)
+        && isValidOptionalString(data, 'level', 20)
+        && isValidId(data.actorUid)
+        && data.actorUid == request.auth.uid
+        && isValidEmail(data.actorEmail)
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 300
+        && isValidOptionalString(data, 'oldValue', 2000)
+        && isValidOptionalString(data, 'newValue', 2000)
+        && data.createdAt is timestamp;
+    }
+
+    // ==================== MODULE 5 VALIDATION BLUEPRINTS ====================
+
+    function isValidActualValue(val) {
+      return val is int
+        || val is float
+        || val is bool
+        || (val is string && val.size() >= 1 && val.size() <= 500);
+    }
+
+    function isValidOptionalEmail(data, key) {
+      return !(key in data) || data[key] == null || isValidEmail(data[key]);
+    }
+
+    function isValidPerformanceRecordStatus(status) {
+      return status is string && status in [
+        'Draft', 'PendingReview', 'Submitted', 'Returned'
+      ];
+    }
+
+    function isValidPerformanceEvaluationStatus(status) {
+      return status is string && status in [
+        'Achieved', 'Not Achieved', 'Pending', 'Target Not Set', 'Not Applicable'
+      ];
+    }
+
+    function isValidReportingPeriodType(pt) {
+      return pt == null || (pt is string && pt in ['ANNUAL', 'SEMESTER', 'QUARTER', 'MONTH']);
+    }
+
+    function isValidStringList(arr, maxLen) {
+      return arr is list
+        && arr.size() <= maxLen
+        && (arr.size() == 0 || (arr[0] is string && arr[0].size() <= 250));
+    }
+
+    function isValidPerformanceRecord(data, recordId) {
+      let periodSuffix = data.reportingPeriodId == null ? 'ANNUAL' : data.reportingPeriodId;
+      return data.keys().hasAll([
+          'recordId', 'academicYearId', 'academicYearBE', 'level',
+          'facultyId', 'curriculumId', 'indicatorId', 'actualValue',
+          'unitId', 'unitName', 'reportingPeriodId', 'reportingPeriodType',
+          'details', 'note', 'recordStatus', 'evaluationStatus',
+          'source', 'importBatchId',
+          'createdBy', 'createdByEmail', 'createdAt',
+          'updatedBy', 'updatedByEmail', 'updatedAt',
+          'submittedBy', 'submittedByEmail', 'submittedAt',
+          'reviewedBy', 'reviewedByEmail', 'reviewedAt', 'returnedReason'
+        ])
+        && data.keys().hasOnly([
+          'recordId', 'academicYearId', 'academicYearBE', 'level',
+          'facultyId', 'curriculumId', 'indicatorId', 'actualValue',
+          'unitId', 'unitName', 'reportingPeriodId', 'reportingPeriodType',
+          'details', 'note', 'recordStatus', 'evaluationStatus',
+          'source', 'importBatchId',
+          'createdBy', 'createdByEmail', 'createdAt',
+          'updatedBy', 'updatedByEmail', 'updatedAt',
+          'submittedBy', 'submittedByEmail', 'submittedAt',
+          'reviewedBy', 'reviewedByEmail', 'reviewedAt', 'returnedReason'
+        ])
+        && data.recordId == recordId
+        && isValidCompositeId(data.recordId)
+        && isValidYearId(data.academicYearId)
+        && isValidYearNumber(data.academicYearBE)
+        && string(data.academicYearBE) == data.academicYearId
+        && isValidId(data.indicatorId)
+        && isValidActualValue(data.actualValue)
+        && data.unitId is string && data.unitId.size() >= 1 && data.unitId.size() <= 64
+        && data.unitName is string && data.unitName.size() >= 1 && data.unitName.size() <= 60
+        && (data.reportingPeriodId == null || isValidId(data.reportingPeriodId))
+        && isValidReportingPeriodType(data.reportingPeriodType)
+        && data.details is string && data.details.size() <= 1000
+        && data.note is string && data.note.size() <= 500
+        && isValidPerformanceRecordStatus(data.recordStatus)
+        && isValidPerformanceEvaluationStatus(data.evaluationStatus)
+        && data.source is string && data.source in ['MANUAL', 'EXCEL_IMPORT']
+        && (data.importBatchId == null || isValidId(data.importBatchId))
+        && (
+          (
+            data.level == 'UNIVERSITY'
+            && data.facultyId == null
+            && data.curriculumId == null
+            && data.recordId == 'PERF_' + data.academicYearId + '_UNIVERSITY_' + data.indicatorId + '_' + periodSuffix
+          )
+          || (
+            data.level == 'FACULTY'
+            && data.facultyId is string && isValidId(data.facultyId)
+            && data.curriculumId == null
+            && data.recordId == 'PERF_' + data.academicYearId + '_FACULTY_' + data.facultyId + '_' + data.indicatorId + '_' + periodSuffix
+          )
+          || (
+            data.level == 'CURRICULUM'
+            && data.facultyId is string && isValidId(data.facultyId)
+            && data.curriculumId is string && isValidId(data.curriculumId)
+            && data.recordId == 'PERF_' + data.academicYearId + '_CURRICULUM_' + data.facultyId + '_' + data.curriculumId + '_' + data.indicatorId + '_' + periodSuffix
+          )
+        )
+        && data.createdBy is string && data.createdBy.size() <= 128
+        && isValidEmail(data.createdByEmail)
+        && data.createdAt is timestamp
+        && data.updatedBy is string && data.updatedBy.size() <= 128
+        && isValidEmail(data.updatedByEmail)
+        && data.updatedAt is timestamp
+        && isValidOptionalString(data, 'submittedBy', 128)
+        && isValidOptionalEmail(data, 'submittedByEmail')
+        && isValidOptionalTimestamp(data, 'submittedAt')
+        && isValidOptionalString(data, 'reviewedBy', 128)
+        && isValidOptionalEmail(data, 'reviewedByEmail')
+        && isValidOptionalTimestamp(data, 'reviewedAt')
+        && isValidOptionalString(data, 'returnedReason', 500);
+    }
+
+    function isValidPerformanceImportBatch(data, batchId) {
+      return data.keys().hasAll([
+          'batchId', 'academicYearId', 'academicYearBE', 'importMode', 'targetLevel',
+          'fileName', 'worksheetName', 'fileStoragePath',
+          'totalRows', 'validRows', 'warningRows', 'invalidRows',
+          'importedRows', 'failedRows', 'importStatus',
+          'importedBy', 'importedByEmail', 'importedAt', 'completedAt'
+        ])
+        && data.keys().hasOnly([
+          'batchId', 'academicYearId', 'academicYearBE', 'importMode', 'targetLevel',
+          'fileName', 'worksheetName', 'fileStoragePath',
+          'totalRows', 'validRows', 'warningRows', 'invalidRows',
+          'importedRows', 'failedRows', 'importStatus',
+          'importedBy', 'importedByEmail', 'importedAt', 'completedAt'
+        ])
+        && data.batchId == batchId
+        && isValidId(data.batchId)
+        && isValidYearId(data.academicYearId)
+        && isValidYearNumber(data.academicYearBE)
+        && string(data.academicYearBE) == data.academicYearId
+        && data.importMode is string && data.importMode in ['COMBINED', 'SEPARATE']
+        && data.targetLevel is string && data.targetLevel in ['ALL', 'UNIVERSITY', 'FACULTY', 'CURRICULUM']
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 200
+        && data.worksheetName is string && data.worksheetName.size() >= 1 && data.worksheetName.size() <= 120
+        && data.fileStoragePath is string && data.fileStoragePath.size() <= 300
+        && data.totalRows is int && data.totalRows >= 0 && data.totalRows <= 50000
+        && data.validRows is int && data.validRows >= 0 && data.validRows <= 50000
+        && data.warningRows is int && data.warningRows >= 0 && data.warningRows <= 50000
+        && data.invalidRows is int && data.invalidRows >= 0 && data.invalidRows <= 50000
+        && data.importedRows is int && data.importedRows >= 0 && data.importedRows <= 50000
+        && data.failedRows is int && data.failedRows >= 0 && data.failedRows <= 50000
+        && data.importStatus is string && data.importStatus in ['COMMITTED', 'PARTIAL', 'FAILED']
+        && data.importedBy is string && data.importedBy.size() <= 128
+        && isValidEmail(data.importedByEmail)
+        && data.importedAt is timestamp
+        && data.completedAt is timestamp;
+    }
+
+    function isValidPerformanceImportRow(data, importRowId) {
+      return data.keys().hasAll([
+          'importRowId', 'batchId', 'rowNumber', 'rawData', 'mappedData',
+          'validationStatus', 'validationErrors', 'validationWarnings',
+          'commitStatus', 'performanceRecordId', 'createdAt', 'createdBy'
+        ])
+        && data.keys().hasOnly([
+          'importRowId', 'batchId', 'rowNumber', 'rawData', 'mappedData',
+          'validationStatus', 'validationErrors', 'validationWarnings',
+          'commitStatus', 'performanceRecordId', 'createdAt', 'createdBy'
+        ])
+        && data.importRowId == importRowId
+        && isValidCompositeId(data.importRowId)
+        && isValidId(data.batchId)
+        && data.rowNumber is int && data.rowNumber >= 1 && data.rowNumber <= 100000
+        && data.rawData is map && data.rawData.keys().size() <= 30
+        && data.mappedData is map && data.mappedData.keys().size() <= 20
+        && data.validationStatus is string && data.validationStatus in ['Valid', 'Warning', 'Invalid']
+        && isValidStringList(data.validationErrors, 10)
+        && isValidStringList(data.validationWarnings, 10)
+        && data.commitStatus is string && data.commitStatus in ['IMPORTED', 'SKIPPED', 'FAILED']
+        && (data.performanceRecordId == null || isValidCompositeId(data.performanceRecordId))
+        && data.createdAt is timestamp
+        && data.createdBy is string && data.createdBy.size() <= 128;
+    }
+
+    function isValidPerformanceChangeLog(data, logId) {
+      return data.keys().hasAll([
+          'logId', 'recordId', 'academicYearId', 'level', 'indicatorId',
+          'action', 'previousValue', 'newValue', 'changedBy', 'changedByEmail',
+          'changedAt', 'reason', 'source'
+        ])
+        && data.keys().hasOnly([
+          'logId', 'recordId', 'academicYearId', 'level', 'indicatorId',
+          'action', 'previousValue', 'newValue', 'changedBy', 'changedByEmail',
+          'changedAt', 'reason', 'source'
+        ])
+        && data.logId == logId
+        && isValidId(data.logId)
+        && isValidCompositeId(data.recordId)
+        && isValidYearId(data.academicYearId)
+        && data.level is string && data.level in ['UNIVERSITY', 'FACULTY', 'CURRICULUM']
+        && isValidId(data.indicatorId)
+        && data.action is string
+        && data.action in [
+          'CREATE', 'UPDATE', 'SUBMIT_FOR_REVIEW',
+          'APPROVE_SUBMITTED', 'RETURN_FOR_REVISION', 'EXCEL_IMPORT'
+        ]
+        && isValidOptionalString(data, 'previousValue', 2000)
+        && isValidOptionalString(data, 'newValue', 2000)
+        && isValidId(data.changedBy)
+        && data.changedBy == request.auth.uid
+        && isValidEmail(data.changedByEmail)
+        && data.changedAt is timestamp
+        && isValidOptionalString(data, 'reason', 500)
+        && data.source is string && data.source in ['MANUAL', 'EXCEL_IMPORT', 'WORKFLOW'];
+    }
+
+    function isValidPerformanceImportTemplate(data, templateId) {
+      return data.keys().hasAll([
+          'templateId', 'templateName', 'importMode', 'level',
+          'columnMapping', 'worksheetName', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'templateId', 'templateName', 'importMode', 'level',
+          'columnMapping', 'worksheetName', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.templateId == templateId
+        && isValidId(data.templateId)
+        && data.templateName is string && data.templateName.size() >= 1 && data.templateName.size() <= 120
+        && data.importMode is string && data.importMode in ['COMBINED', 'SEPARATE']
+        && data.level is string && data.level in ['ALL', 'UNIVERSITY', 'FACULTY', 'CURRICULUM']
+        && data.columnMapping is map && data.columnMapping.keys().size() <= 20
+        && data.worksheetName is string && data.worksheetName.size() <= 120
+        && data.createdBy is string && data.createdBy.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPerformanceReportingPeriod(data, periodId) {
+      return data.keys().hasAll([
+          'periodId', 'academicYearId', 'academicYearBE', 'periodType',
+          'labelTh', 'sortOrder', 'isActive',
+          'createdBy', 'createdAt', 'updatedBy', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'periodId', 'academicYearId', 'academicYearBE', 'periodType',
+          'labelTh', 'sortOrder', 'isActive',
+          'createdBy', 'createdAt', 'updatedBy', 'updatedAt'
+        ])
+        && data.periodId == periodId
+        && isValidId(data.periodId)
+        && isValidYearId(data.academicYearId)
+        && isValidYearNumber(data.academicYearBE)
+        && string(data.academicYearBE) == data.academicYearId
+        && data.periodType is string && data.periodType in ['ANNUAL', 'SEMESTER', 'QUARTER', 'MONTH']
+        && data.labelTh is string && data.labelTh.size() >= 1 && data.labelTh.size() <= 100
+        && data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 999
+        && data.isActive is bool
+        && data.createdBy is string && data.createdBy.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedBy is string && data.updatedBy.size() <= 128
+        && data.updatedAt is timestamp;
+    }
+
+    // ==================== MODULE 6 EVIDENCE VALIDATION BLUEPRINTS ====================
+
+    function isValidEvidenceStatus(status) {
+      return status is string
+        && status in ['Draft', 'Submitted', 'Verified', 'Returned', 'Archived', 'Inactive'];
+    }
+
+    function isValidEvidenceExtension(ext) {
+      return ext is string
+        && ext in [
+          '.pdf', '.doc', '.docx', '.xls', '.xlsx',
+          '.ppt', '.pptx', '.jpg', '.jpeg', '.png', '.webp', '.txt', '.csv'
+        ];
+    }
+
+    function isValidEvidenceCategory(data, categoryId) {
+      return data.keys().hasAll([
+          'categoryId', 'categoryCode', 'categoryName', 'categoryNameEn',
+          'description', 'sortOrder', 'status',
+          'createdBy', 'createdAt', 'updatedBy', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'categoryId', 'categoryCode', 'categoryName', 'categoryNameEn',
+          'description', 'sortOrder', 'status',
+          'createdBy', 'createdAt', 'updatedBy', 'updatedAt'
+        ])
+        && data.categoryId == categoryId
+        && isValidId(data.categoryId)
+        && isValidId(data.categoryCode) && data.categoryCode.size() <= 32
+        && data.categoryName is string && data.categoryName.size() >= 1 && data.categoryName.size() <= 150
+        && data.categoryNameEn is string && data.categoryNameEn.size() <= 150
+        && data.description is string && data.description.size() <= 500
+        && data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 9999
+        && isValidEntityStatus(data.status)
+        && data.createdBy is string && data.createdBy.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedBy is string && data.updatedBy.size() <= 128
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEvidenceDocument(data, evidenceId) {
+      return data.keys().hasAll([
+          'evidenceId', 'evidenceCode', 'documentName', 'documentDescription',
+          'categoryId', 'academicYearId', 'academicYearBE', 'level',
+          'facultyId', 'curriculumId', 'ownerId', 'ownerEmail',
+          'currentVersionId', 'currentVersionNumber', 'currentFileName',
+          'currentFileExtension', 'currentMimeType', 'currentFileSize',
+          'currentStoragePath', 'documentDate', 'note', 'status',
+          'submittedBy', 'submittedByEmail', 'submittedAt',
+          'reviewedBy', 'reviewedByEmail', 'reviewedAt', 'returnReason',
+          'createdBy', 'createdByEmail', 'createdAt',
+          'updatedBy', 'updatedByEmail', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'evidenceId', 'evidenceCode', 'documentName', 'documentDescription',
+          'categoryId', 'academicYearId', 'academicYearBE', 'level',
+          'facultyId', 'curriculumId', 'ownerId', 'ownerEmail',
+          'currentVersionId', 'currentVersionNumber', 'currentFileName',
+          'currentFileExtension', 'currentMimeType', 'currentFileSize',
+          'currentStoragePath', 'documentDate', 'note', 'status',
+          'submittedBy', 'submittedByEmail', 'submittedAt',
+          'reviewedBy', 'reviewedByEmail', 'reviewedAt', 'returnReason',
+          'createdBy', 'createdByEmail', 'createdAt',
+          'updatedBy', 'updatedByEmail', 'updatedAt'
+        ])
+        && data.evidenceId == evidenceId
+        && isValidId(data.evidenceId)
+        && isValidId(data.evidenceCode) && data.evidenceCode.size() <= 48
+        && data.documentName is string && data.documentName.size() >= 1 && data.documentName.size() <= 250
+        && data.documentDescription is string && data.documentDescription.size() <= 1000
+        && isValidId(data.categoryId) && data.categoryId.size() <= 64
+        && isValidYearId(data.academicYearId)
+        && isValidYearNumber(data.academicYearBE)
+        && string(data.academicYearBE) == data.academicYearId
+        && (
+          (data.level == 'UNIVERSITY' && data.facultyId == null && data.curriculumId == null)
+          || (data.level == 'FACULTY' && data.facultyId is string && isValidId(data.facultyId) && data.curriculumId == null)
+          || (data.level == 'CURRICULUM' && data.facultyId is string && isValidId(data.facultyId) && data.curriculumId is string && isValidId(data.curriculumId))
+        )
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && isValidEmail(data.ownerEmail)
+        && isValidId(data.currentVersionId)
+        && data.currentVersionNumber is string && data.currentVersionNumber.size() >= 1 && data.currentVersionNumber.size() <= 20
+        && data.currentFileName is string && data.currentFileName.size() >= 1 && data.currentFileName.size() <= 240
+        && isValidEvidenceExtension(data.currentFileExtension)
+        && data.currentMimeType is string && data.currentMimeType.size() >= 3 && data.currentMimeType.size() <= 150
+        && data.currentFileSize is int && data.currentFileSize >= 1 && data.currentFileSize <= 52428800
+        && data.currentStoragePath is string && data.currentStoragePath.size() >= 1 && data.currentStoragePath.size() <= 350
+        && data.documentDate is string && data.documentDate.size() <= 20
+        && data.note is string && data.note.size() <= 500
+        && isValidEvidenceStatus(data.status)
+        && isValidOptionalString(data, 'submittedBy', 128)
+        && isValidOptionalEmail(data, 'submittedByEmail')
+        && isValidOptionalTimestamp(data, 'submittedAt')
+        && isValidOptionalString(data, 'reviewedBy', 128)
+        && isValidOptionalEmail(data, 'reviewedByEmail')
+        && isValidOptionalTimestamp(data, 'reviewedAt')
+        && isValidOptionalString(data, 'returnReason', 500)
+        && data.createdBy is string && data.createdBy.size() <= 128
+        && isValidEmail(data.createdByEmail)
+        && data.createdAt is timestamp
+        && data.updatedBy is string && data.updatedBy.size() <= 128
+        && isValidEmail(data.updatedByEmail)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEvidenceVersion(data, versionId) {
+      return data.keys().hasAll([
+          'versionId', 'evidenceId', 'academicYearId', 'level',
+          'facultyId', 'curriculumId', 'versionNumber', 'fileName',
+          'fileExtension', 'mimeType', 'fileSize', 'storagePath',
+          'checksum', 'changeNote', 'uploadedBy', 'uploadedByEmail',
+          'uploadedAt', 'isCurrent', 'status'
+        ])
+        && data.keys().hasOnly([
+          'versionId', 'evidenceId', 'academicYearId', 'level',
+          'facultyId', 'curriculumId', 'versionNumber', 'fileName',
+          'fileExtension', 'mimeType', 'fileSize', 'storagePath',
+          'checksum', 'changeNote', 'uploadedBy', 'uploadedByEmail',
+          'uploadedAt', 'isCurrent', 'status'
+        ])
+        && data.versionId == versionId
+        && isValidId(data.versionId)
+        && isValidId(data.evidenceId)
+        && isValidYearId(data.academicYearId)
+        && (
+          (data.level == 'UNIVERSITY' && data.facultyId == null && data.curriculumId == null)
+          || (data.level == 'FACULTY' && data.facultyId is string && isValidId(data.facultyId) && data.curriculumId == null)
+          || (data.level == 'CURRICULUM' && data.facultyId is string && isValidId(data.facultyId) && data.curriculumId is string && isValidId(data.curriculumId))
+        )
+        && data.versionNumber is string && data.versionNumber.size() >= 1 && data.versionNumber.size() <= 20
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 240
+        && isValidEvidenceExtension(data.fileExtension)
+        && data.mimeType is string && data.mimeType.size() >= 3 && data.mimeType.size() <= 150
+        && data.fileSize is int && data.fileSize >= 1 && data.fileSize <= 52428800
+        && data.storagePath is string && data.storagePath.size() >= 1 && data.storagePath.size() <= 350
+        && data.checksum is string && data.checksum.size() >= 16 && data.checksum.size() <= 128
+        && data.changeNote is string && data.changeNote.size() <= 500
+        && data.uploadedBy is string && data.uploadedBy.size() <= 128
+        && isValidEmail(data.uploadedByEmail)
+        && data.uploadedAt is timestamp
+        && data.isCurrent is bool
+        && data.status is string && data.status in ['active', 'archived'];
+    }
+
+    function isValidEvidenceIndicatorLink(data, linkId) {
+      return data.keys().hasAll([
+          'linkId', 'evidenceId', 'indicatorId', 'academicYearId', 'level',
+          'facultyId', 'curriculumId', 'isCrossLevel',
+          'linkedBy', 'linkedByEmail', 'linkedAt', 'status',
+          'unlinkedBy', 'unlinkedAt'
+        ])
+        && data.keys().hasOnly([
+          'linkId', 'evidenceId', 'indicatorId', 'academicYearId', 'level',
+          'facultyId', 'curriculumId', 'isCrossLevel',
+          'linkedBy', 'linkedByEmail', 'linkedAt', 'status',
+          'unlinkedBy', 'unlinkedAt'
+        ])
+        && data.linkId == linkId
+        && isValidLongCompositeId(data.linkId)
+        && isValidId(data.evidenceId)
+        && isValidId(data.indicatorId)
+        && isValidYearId(data.academicYearId)
+        && (
+          (data.level == 'UNIVERSITY' && data.facultyId == null && data.curriculumId == null)
+          || (data.level == 'FACULTY' && data.facultyId is string && isValidId(data.facultyId) && data.curriculumId == null)
+          || (data.level == 'CURRICULUM' && data.facultyId is string && isValidId(data.facultyId) && data.curriculumId is string && isValidId(data.curriculumId))
+        )
+        && data.isCrossLevel is bool
+        && data.linkedBy is string && data.linkedBy.size() <= 128
+        && isValidEmail(data.linkedByEmail)
+        && data.linkedAt is timestamp
+        && data.status is string && data.status in ['active', 'unlinked']
+        && isValidOptionalString(data, 'unlinkedBy', 128)
+        && isValidOptionalTimestamp(data, 'unlinkedAt');
+    }
+
+    function isValidEvidencePerformanceLink(data, linkId) {
+      return data.keys().hasAll([
+          'linkId', 'evidenceId', 'recordId', 'academicYearId', 'level',
+          'facultyId', 'curriculumId', 'indicatorId', 'isCrossLevel',
+          'linkedBy', 'linkedByEmail', 'linkedAt', 'status',
+          'unlinkedBy', 'unlinkedAt'
+        ])
+        && data.keys().hasOnly([
+          'linkId', 'evidenceId', 'recordId', 'academicYearId', 'level',
+          'facultyId', 'curriculumId', 'indicatorId', 'isCrossLevel',
+          'linkedBy', 'linkedByEmail', 'linkedAt', 'status',
+          'unlinkedBy', 'unlinkedAt'
+        ])
+        && data.linkId == linkId
+        && data.linkId == 'EPL_' + data.evidenceId + '_' + data.recordId
+        && isValidLongCompositeId(data.linkId)
+        && isValidId(data.evidenceId)
+        && isValidCompositeId(data.recordId)
+        && isValidYearId(data.academicYearId)
+        && isValidId(data.indicatorId)
+        && (
+          (data.level == 'UNIVERSITY' && data.facultyId == null && data.curriculumId == null)
+          || (data.level == 'FACULTY' && data.facultyId is string && isValidId(data.facultyId) && data.curriculumId == null)
+          || (data.level == 'CURRICULUM' && data.facultyId is string && isValidId(data.facultyId) && data.curriculumId is string && isValidId(data.curriculumId))
+        )
+        && data.isCrossLevel is bool
+        && data.linkedBy is string && data.linkedBy.size() <= 128
+        && isValidEmail(data.linkedByEmail)
+        && data.linkedAt is timestamp
+        && data.status is string && data.status in ['active', 'unlinked']
+        && isValidOptionalString(data, 'unlinkedBy', 128)
+        && isValidOptionalTimestamp(data, 'unlinkedAt');
+    }
+
+    function isValidEvidenceReview(data, reviewId) {
+      return data.keys().hasAll([
+          'reviewId', 'evidenceId', 'versionId', 'versionNumber',
+          'level', 'facultyId', 'curriculumId',
+          'reviewStatus', 'reviewerId', 'reviewerEmail', 'reviewDate',
+          'comment', 'returnReason'
+        ])
+        && data.keys().hasOnly([
+          'reviewId', 'evidenceId', 'versionId', 'versionNumber',
+          'level', 'facultyId', 'curriculumId',
+          'reviewStatus', 'reviewerId', 'reviewerEmail', 'reviewDate',
+          'comment', 'returnReason'
+        ])
+        && data.reviewId == reviewId
+        && isValidId(data.reviewId)
+        && isValidId(data.evidenceId)
+        && isValidId(data.versionId)
+        && data.versionNumber is string && data.versionNumber.size() >= 1 && data.versionNumber.size() <= 20
+        && (
+          (data.level == 'UNIVERSITY' && data.facultyId == null && data.curriculumId == null)
+          || (data.level == 'FACULTY' && data.facultyId is string && isValidId(data.facultyId) && data.curriculumId == null)
+          || (data.level == 'CURRICULUM' && data.facultyId is string && isValidId(data.facultyId) && data.curriculumId is string && isValidId(data.curriculumId))
+        )
+        && data.reviewStatus is string && data.reviewStatus in ['Submitted', 'Verified', 'Returned', 'Archived']
+        && isValidId(data.reviewerId)
+        && data.reviewerId == request.auth.uid
+        && isValidEmail(data.reviewerEmail)
+        && data.reviewDate is timestamp
+        && data.comment is string && data.comment.size() <= 1000
+        && isValidOptionalString(data, 'returnReason', 500);
+    }
+
+    function isValidEvidenceChangeLog(data, logId) {
+      return data.keys().hasAll([
+          'logId', 'evidenceId', 'action', 'previousData', 'newData',
+          'changedBy', 'changedByEmail', 'changedAt', 'reason'
+        ])
+        && data.keys().hasOnly([
+          'logId', 'evidenceId', 'action', 'previousData', 'newData',
+          'changedBy', 'changedByEmail', 'changedAt', 'reason'
+        ])
+        && data.logId == logId
+        && isValidId(data.logId)
+        && isValidId(data.evidenceId)
+        && data.action is string
+        && data.action in [
+          'UPLOAD', 'EDIT_METADATA', 'UPLOAD_VERSION', 'SET_CURRENT_VERSION',
+          'LINK_INDICATOR', 'UNLINK_INDICATOR', 'LINK_PERFORMANCE', 'UNLINK_PERFORMANCE',
+          'SUBMIT', 'VERIFY', 'RETURN', 'ARCHIVE', 'DEACTIVATE', 'REACTIVATE', 'DOWNLOAD'
+        ]
+        && isValidOptionalString(data, 'previousData', 2000)
+        && isValidOptionalString(data, 'newData', 2000)
+        && isValidId(data.changedBy)
+        && data.changedBy == request.auth.uid
+        && isValidEmail(data.changedByEmail)
+        && data.changedAt is timestamp
+        && isValidOptionalString(data, 'reason', 500);
+    }
+
+    function isValidEvidenceSystemConfig(data, configId) {
+      return data.keys().hasAll([
+          'configId', 'allowedExtensions', 'maxFileSizeMB', 'updatedBy', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'configId', 'allowedExtensions', 'maxFileSizeMB', 'updatedBy', 'updatedAt'
+        ])
+        && data.configId == configId
+        && data.configId == 'default'
+        && data.allowedExtensions is list
+        && data.allowedExtensions.size() >= 1
+        && data.allowedExtensions.size() <= 20
+        && isValidEvidenceExtension(data.allowedExtensions[0])
+        && data.maxFileSizeMB is int
+        && data.maxFileSizeMB >= 1
+        && data.maxFileSizeMB <= 50
+        && data.updatedBy is string && data.updatedBy.size() <= 128
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEvidenceIndicatorRequirement(data, indicatorId) {
+      return data.keys().hasAll([
+          'indicatorId', 'requirement', 'note', 'updatedBy', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'indicatorId', 'requirement', 'note', 'updatedBy', 'updatedAt'
+        ])
+        && data.indicatorId == indicatorId
+        && isValidId(data.indicatorId)
+        && data.requirement is string && data.requirement in ['REQUIRED', 'OPTIONAL', 'NOT_REQUIRED']
+        && data.note is string && data.note.size() <= 300
+        && data.updatedBy is string && data.updatedBy.size() <= 128
+        && data.updatedAt is timestamp;
+    }
+
+    // ==================== COLLECTION RULES ====================
+
+    // 1. Authorized User Profiles & RBAC Allowlist (PII Isolated)
+    match /users/{userId} {
+      allow get: if isVerifiedUser()
+        && isValidId(userId)
+        && (request.auth.uid == userId || isAdmin());
+
+      allow list: if isAdmin() && existing().uid is string;
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isAdmin();
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'email', 'displayName', 'photoURL', 'role', 'facultyIds',
+            'curriculumIds', 'isActive', 'updatedAt', 'updatedBy'
+          ])
+          && !(
+            userId == request.auth.uid
+            && (incoming().role != 'admin' || incoming().isActive != true)
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // 2. Academic Years (Whole-Year Lifecycle & Mandatory Reopen Reason)
+    match /academicYears/{yearId} {
+      allow get: if isValidYearId(yearId) && (isAdmin() || hasActiveUserDoc());
+      allow list: if (isAdmin() || hasActiveUserDoc()) && existing().year is int;
+
+      allow create: if isVerifiedUser()
+        && isValidYearId(yearId)
+        && isValidAcademicYear(incoming(), yearId)
+        && incoming().status == 'Open'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().createdBy == request.auth.uid
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin();
+
+      allow update: if isVerifiedUser()
+        && isValidYearId(yearId)
+        && isValidAcademicYear(incoming(), yearId)
+        && incoming().academicYearId == existing().academicYearId
+        && incoming().year == existing().year
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdBy == existing().createdBy
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin()
+        && (
+          // Action 1: Edit Open/Reopened year name
+          (
+            existing().status in ['Open', 'Reopened']
+            && incoming().status == existing().status
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt', 'updatedBy'])
+          )
+          // Action 2: Close whole academic year
+          || (
+            existing().status in ['Open', 'Reopened']
+            && incoming().status == 'Closed'
+            && incoming().closedAt == request.time
+            && incoming().closedBy == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'closedAt', 'closedBy', 'updatedAt', 'updatedBy'
+            ])
+          )
+          // Action 3: Reopen closed academic year (requires non-empty reason)
+          || (
+            existing().status == 'Closed'
+            && incoming().status == 'Reopened'
+            && incoming().reopenReason is string
+            && incoming().reopenReason.size() >= 3
+            && incoming().reopenReason.size() <= 500
+            && incoming().reopenedAt == request.time
+            && incoming().reopenedBy == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'reopenedAt', 'reopenedBy', 'reopenReason', 'updatedAt', 'updatedBy'
+            ])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // 3. Faculty Master Records
+    match /faculties/{facultyId} {
+      allow get: if isValidId(facultyId) && canReadFaculty(facultyId);
+      allow list: if canReadFaculty(existing().facultyId);
+
+      allow create: if isVerifiedUser()
+        && isValidId(facultyId)
+        && isValidFacultyMaster(incoming(), facultyId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().createdBy == request.auth.uid
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin();
+
+      allow update: if isVerifiedUser()
+        && isValidId(facultyId)
+        && isValidFacultyMaster(incoming(), facultyId)
+        && incoming().facultyId == existing().facultyId
+        && incoming().facultyCode == existing().facultyCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdBy == existing().createdBy
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'facultyNameTH', 'facultyNameEN', 'description', 'isActive', 'updatedAt', 'updatedBy'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // 4. Faculty Year Records (Enforces Whole-Year Closure)
+    match /facultyYearRecords/{recordId} {
+      allow get: if isValidId(recordId) && canReadFaculty(existing().facultyId);
+      allow list: if canReadFaculty(existing().facultyId);
+
+      allow create: if isVerifiedUser()
+        && isValidId(recordId)
+        && isValidFacultyYearRecord(incoming(), recordId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().createdBy == request.auth.uid
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin()
+        && isAcademicYearWritable(incoming().academicYearId)
+        && exists(/databases/$(database)/documents/faculties/$(incoming().facultyId));
+
+      allow update: if isVerifiedUser()
+        && isValidId(recordId)
+        && isValidFacultyYearRecord(incoming(), recordId)
+        && incoming().facultyYearRecordId == existing().facultyYearRecordId
+        && incoming().facultyId == existing().facultyId
+        && incoming().academicYearId == existing().academicYearId
+        && incoming().year == existing().year
+        && incoming().facultyCode == existing().facultyCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdBy == existing().createdBy
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin()
+        && isAcademicYearWritable(existing().academicYearId)
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'facultyNameTH', 'facultyNameEN', 'description', 'isActive', 'updatedAt', 'updatedBy'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // 5. Curriculum Master Records
+    match /curricula/{curriculumId} {
+      allow get: if isValidId(curriculumId) && canReadCurriculum(curriculumId, existing().facultyId);
+      allow list: if canReadCurriculum(existing().curriculumId, existing().facultyId);
+
+      allow create: if isVerifiedUser()
+        && isValidId(curriculumId)
+        && isValidCurriculumMaster(incoming(), curriculumId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().createdBy == request.auth.uid
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin()
+        && exists(/databases/$(database)/documents/faculties/$(incoming().facultyId));
+
+      allow update: if isVerifiedUser()
+        && isValidId(curriculumId)
+        && isValidCurriculumMaster(incoming(), curriculumId)
+        && incoming().curriculumId == existing().curriculumId
+        && incoming().curriculumCode == existing().curriculumCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdBy == existing().createdBy
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin()
+        && exists(/databases/$(database)/documents/faculties/$(incoming().facultyId))
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'curriculumNameTH', 'curriculumNameEN', 'degreeLevel', 'programType',
+          'facultyId', 'description', 'isActive', 'updatedAt', 'updatedBy'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // 6. Curriculum Year Records (Enforces Whole-Year Closure & Active Faculty in Year)
+    match /curriculumYearRecords/{recordId} {
+      allow get: if isValidId(recordId) && canReadCurriculum(existing().curriculumId, existing().facultyId);
+      allow list: if canReadCurriculum(existing().curriculumId, existing().facultyId);
+
+      allow create: if isVerifiedUser()
+        && isValidId(recordId)
+        && isValidCurriculumYearRecord(incoming(), recordId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().createdBy == request.auth.uid
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin()
+        && isAcademicYearWritable(incoming().academicYearId)
+        && exists(/databases/$(database)/documents/curricula/$(incoming().curriculumId))
+        && isFacultyActiveInYear(incoming().facultyId, incoming().academicYearId);
+
+      allow update: if isVerifiedUser()
+        && isValidId(recordId)
+        && isValidCurriculumYearRecord(incoming(), recordId)
+        && incoming().curriculumYearRecordId == existing().curriculumYearRecordId
+        && incoming().curriculumId == existing().curriculumId
+        && incoming().academicYearId == existing().academicYearId
+        && incoming().year == existing().year
+        && incoming().curriculumCode == existing().curriculumCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdBy == existing().createdBy
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin()
+        && isAcademicYearWritable(existing().academicYearId)
+        && (
+          incoming().isActive == false
+          || isFacultyActiveInYear(incoming().facultyId, existing().academicYearId)
+        )
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'curriculumNameTH', 'curriculumNameEN', 'facultyId', 'degreeLevel',
+          'programType', 'description', 'isActive', 'updatedAt', 'updatedBy'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // 7. Instructor Master Records
+    match /instructors/{instructorId} {
+      allow get: if isValidId(instructorId) && isAdmin();
+      allow list: if isAdmin() && existing().instructorId is string;
+
+      allow create: if isVerifiedUser()
+        && isValidId(instructorId)
+        && isValidInstructorMaster(incoming(), instructorId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().createdBy == request.auth.uid
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin();
+
+      allow update: if isVerifiedUser()
+        && isValidId(instructorId)
+        && isValidInstructorMaster(incoming(), instructorId)
+        && incoming().instructorId == existing().instructorId
+        && incoming().instructorCode == existing().instructorCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdBy == existing().createdBy
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'prefix', 'firstNameTH', 'lastNameTH', 'firstNameEN', 'lastNameEN',
+          'gender', 'highestDegree', 'academicPosition', 'employmentStatus',
+          'isActive', 'updatedAt', 'updatedBy'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // 8. Instructor Year Records (Year-Specific Employment & Rank History)
+    match /instructorYearRecords/{recordId} {
+      allow get: if isValidId(recordId) && isAdmin();
+      allow list: if isAdmin() && existing().instructorId is string;
+
+      allow create: if isVerifiedUser()
+        && isValidId(recordId)
+        && isValidInstructorYearRecord(incoming(), recordId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().createdBy == request.auth.uid
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin()
+        && isAcademicYearWritable(incoming().academicYearId)
+        && exists(/databases/$(database)/documents/instructors/$(incoming().instructorId));
+
+      allow update: if isVerifiedUser()
+        && isValidId(recordId)
+        && isValidInstructorYearRecord(incoming(), recordId)
+        && incoming().instructorYearRecordId == existing().instructorYearRecordId
+        && incoming().instructorId == existing().instructorId
+        && incoming().academicYearId == existing().academicYearId
+        && incoming().year == existing().year
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdBy == existing().createdBy
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin()
+        && isAcademicYearWritable(existing().academicYearId)
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'highestDegree', 'academicPosition', 'employmentStatus',
+          'isActive', 'updatedAt', 'updatedBy'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // 9. Instructor Assignments (Many-to-Many per Academic Year)
+    match /instructorAssignments/{assignmentId} {
+      allow get: if isValidId(assignmentId) && canReadCurriculum(existing().curriculumId, existing().facultyId);
+      allow list: if canReadCurriculum(existing().curriculumId, existing().facultyId);
+
+      allow create: if isVerifiedUser()
+        && isValidId(assignmentId)
+        && isValidInstructorAssignment(incoming(), assignmentId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().createdBy == request.auth.uid
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin()
+        && isAcademicYearWritable(incoming().academicYearId)
+        && isCurriculumActiveInYear(
+          incoming().curriculumId,
+          incoming().academicYearId,
+          incoming().facultyId
+        )
+        && exists(/databases/$(database)/documents/instructors/$(incoming().instructorId))
+        && get(/databases/$(database)/documents/instructors/$(incoming().instructorId)).data.isActive == true;
+
+      allow update: if isVerifiedUser()
+        && isValidId(assignmentId)
+        && isValidInstructorAssignment(incoming(), assignmentId)
+        && incoming().assignmentId == existing().assignmentId
+        && incoming().academicYearId == existing().academicYearId
+        && incoming().year == existing().year
+        && incoming().facultyId == existing().facultyId
+        && incoming().curriculumId == existing().curriculumId
+        && incoming().instructorId == existing().instructorId
+        && incoming().assignmentType == existing().assignmentType
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdBy == existing().createdBy
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin()
+        && isAcademicYearWritable(existing().academicYearId)
+        && (
+          incoming().isActive == false
+          || isCurriculumActiveInYear(
+            existing().curriculumId,
+            existing().academicYearId,
+            existing().facultyId
+          )
+        )
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'note', 'isActive', 'updatedAt', 'updatedBy'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // 10. Immutable Append-Only Audit Trail
+    match /auditLogs/{logId} {
+      allow get: if isVerifiedUser() && isValidId(logId) && isAdmin();
+      allow list: if isAdmin() && existing().actorUid is string;
+
+      allow create: if isVerifiedUser()
+        && isValidId(logId)
+        && isValidAuditLog(incoming())
+        && incoming().createdAt == request.time
+        && (
+          isAdmin()
+          || (hasActiveUserDoc() && incoming().action == 'REPORT_EXPORTED')
+        );
+
+      allow update, delete: if false;
+    }
+
+    // 11. Dynamic Quality Indicators (Stable Generated ID)
+    match /indicators/{indicatorId} {
+      allow get: if isValidId(indicatorId) && (isAdmin() || hasActiveUserDoc());
+      allow list: if (isAdmin() || hasActiveUserDoc()) && existing().indicatorId is string;
+
+      allow create: if isVerifiedUser()
+        && isValidId(indicatorId)
+        && isValidIndicator(incoming(), indicatorId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().createdBy == request.auth.uid
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin();
+
+      allow update: if isVerifiedUser()
+        && isValidId(indicatorId)
+        && isValidIndicator(incoming(), indicatorId)
+        && incoming().indicatorId == existing().indicatorId
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdBy == existing().createdBy
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'indicatorCode', 'indicatorName', 'indicatorNameEn', 'description',
+          'categoryId', 'category', 'dataType', 'unitId', 'unit',
+          'calculationMethod', 'formula', 'numeratorLabel', 'denominatorLabel',
+          'direction', 'applicableLevels', 'status', 'sortOrder',
+          'updatedAt', 'updatedBy'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // 12. Indicator Categories
+    match /indicator_categories/{categoryId} {
+      allow get: if isValidId(categoryId) && (isAdmin() || hasActiveUserDoc());
+      allow list: if (isAdmin() || hasActiveUserDoc()) && existing().name is string;
+
+      allow create: if isVerifiedUser()
+        && isValidId(categoryId)
+        && isValidIndicatorCategory(incoming(), categoryId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().createdBy == request.auth.uid
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin();
+
+      allow update: if isVerifiedUser()
+        && isValidId(categoryId)
+        && isValidIndicatorCategory(incoming(), categoryId)
+        && incoming().categoryId == existing().categoryId
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdBy == existing().createdBy
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'description', 'sortOrder', 'isActive', 'updatedAt', 'updatedBy'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // 13. Indicator Units
+    match /indicator_units/{unitId} {
+      allow get: if isValidId(unitId) && (isAdmin() || hasActiveUserDoc());
+      allow list: if (isAdmin() || hasActiveUserDoc()) && existing().name is string;
+
+      allow create: if isVerifiedUser()
+        && isValidId(unitId)
+        && isValidIndicatorUnit(incoming(), unitId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().createdBy == request.auth.uid
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin();
+
+      allow update: if isVerifiedUser()
+        && isValidId(unitId)
+        && isValidIndicatorUnit(incoming(), unitId)
+        && incoming().unitId == existing().unitId
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdBy == existing().createdBy
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'symbol', 'isActive', 'updatedAt', 'updatedBy'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // 14. Indicator Evaluation Rules (Paired 1:1 with indicators)
+    match /indicator_evaluation_rules/{ruleId} {
+      allow get: if isValidId(ruleId) && (isAdmin() || hasActiveUserDoc());
+      allow list: if (isAdmin() || hasActiveUserDoc()) && existing().indicatorId is string;
+
+      allow create: if isVerifiedUser()
+        && isValidId(ruleId)
+        && isValidIndicatorEvaluationRule(incoming(), ruleId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().createdBy == request.auth.uid
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin()
+        && exists(/databases/$(database)/documents/indicators/$(incoming().indicatorId));
+
+      allow update: if isVerifiedUser()
+        && isValidId(ruleId)
+        && isValidIndicatorEvaluationRule(incoming(), ruleId)
+        && incoming().ruleId == existing().ruleId
+        && incoming().indicatorId == existing().indicatorId
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdBy == existing().createdBy
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'direction', 'calculationMethod', 'formula', 'numeratorLabel',
+          'denominatorLabel', 'description', 'isActive', 'updatedAt', 'updatedBy'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // 15. Independent Indicator Targets (University / Faculty / Curriculum)
+    match /indicator_targets/{targetId} {
+      allow get: if isValidId(targetId) && canReadIndicatorTarget(existing());
+      allow list: if canReadIndicatorTarget(existing());
+
+      allow create: if isVerifiedUser()
+        && isValidId(targetId)
+        && isValidIndicatorTarget(incoming(), targetId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().createdBy == request.auth.uid
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin()
+        && isAcademicYearWritable(incoming().academicYearId)
+        && exists(/databases/$(database)/documents/indicators/$(incoming().indicatorId))
+        && get(/databases/$(database)/documents/indicators/$(incoming().indicatorId)).data.status == 'active'
+        && incoming().level in get(/databases/$(database)/documents/indicators/$(incoming().indicatorId)).data.applicableLevels
+        && (
+          incoming().level == 'UNIVERSITY'
+          || (
+            incoming().level == 'FACULTY'
+            && isFacultyActiveInYear(incoming().facultyId, incoming().academicYearId)
+          )
+          || (
+            incoming().level == 'CURRICULUM'
+            && isCurriculumActiveInYear(
+              incoming().curriculumId,
+              incoming().academicYearId,
+              incoming().facultyId
+            )
+          )
+        );
+
+      allow update: if isVerifiedUser()
+        && isValidId(targetId)
+        && isValidIndicatorTarget(incoming(), targetId)
+        && incoming().targetId == existing().targetId
+        && incoming().academicYearId == existing().academicYearId
+        && incoming().academicYearBE == existing().academicYearBE
+        && incoming().level == existing().level
+        && incoming().facultyId == existing().facultyId
+        && incoming().curriculumId == existing().curriculumId
+        && incoming().indicatorId == existing().indicatorId
+        && incoming().unitId == existing().unitId
+        && incoming().unitName == existing().unitName
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdBy == existing().createdBy
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin()
+        && isAcademicYearWritable(existing().academicYearId)
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'targetValue', 'note', 'status', 'updatedAt', 'updatedBy'
+        ]);
+
+      allow delete: if isVerifiedUser()
+        && isValidId(targetId)
+        && isAdmin()
+        && isAcademicYearWritable(existing().academicYearId);
+    }
+
+    // 16. Immutable Indicator & Target Change History
+    match /indicator_change_logs/{logId} {
+      allow get: if isVerifiedUser() && isValidId(logId) && isAdmin();
+      allow list: if isAdmin() && existing().actorUid is string;
+
+      allow create: if isVerifiedUser()
+        && isValidId(logId)
+        && isValidIndicatorChangeLog(incoming())
+        && incoming().createdAt == request.time
+        && isAdmin();
+
+      allow update, delete: if false;
+    }
+
+    // 17. Performance Records (Actual Performance — 3 Independent Levels + Workflow + Closed Year Lock)
+    match /performance_records/{recordId} {
+      allow get: if isValidCompositeId(recordId) && canReadIndicatorTarget(existing());
+      allow list: if canReadIndicatorTarget(existing());
+
+      allow create: if isVerifiedUser()
+        && isValidCompositeId(recordId)
+        && isValidPerformanceRecord(incoming(), recordId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().createdBy == request.auth.uid
+        && incoming().updatedBy == request.auth.uid
+        && incoming().recordStatus in ['Draft', 'PendingReview']
+        && isAdmin()
+        && isAcademicYearWritable(incoming().academicYearId)
+        && exists(/databases/$(database)/documents/indicators/$(incoming().indicatorId))
+        && get(/databases/$(database)/documents/indicators/$(incoming().indicatorId)).data.status == 'active'
+        && incoming().level in get(/databases/$(database)/documents/indicators/$(incoming().indicatorId)).data.applicableLevels
+        && (
+          incoming().level == 'UNIVERSITY'
+          || (
+            incoming().level == 'FACULTY'
+            && isFacultyActiveInYear(incoming().facultyId, incoming().academicYearId)
+          )
+          || (
+            incoming().level == 'CURRICULUM'
+            && isCurriculumActiveInYear(
+              incoming().curriculumId,
+              incoming().academicYearId,
+              incoming().facultyId
+            )
+          )
+        );
+
+      allow update: if isVerifiedUser()
+        && isValidCompositeId(recordId)
+        && isValidPerformanceRecord(incoming(), recordId)
+        && incoming().recordId == existing().recordId
+        && incoming().academicYearId == existing().academicYearId
+        && incoming().academicYearBE == existing().academicYearBE
+        && incoming().level == existing().level
+        && incoming().facultyId == existing().facultyId
+        && incoming().curriculumId == existing().curriculumId
+        && incoming().indicatorId == existing().indicatorId
+        && incoming().unitId == existing().unitId
+        && incoming().unitName == existing().unitName
+        && incoming().reportingPeriodId == existing().reportingPeriodId
+        && incoming().reportingPeriodType == existing().reportingPeriodType
+        && incoming().source == existing().source
+        && incoming().importBatchId == existing().importBatchId
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdByEmail == existing().createdByEmail
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin()
+        && isAcademicYearWritable(existing().academicYearId)
+        && (
+          // Action 1: Edit actual value / details / note (Blocked when already Submitted)
+          (
+            existing().recordStatus in ['Draft', 'Returned', 'PendingReview']
+            && incoming().recordStatus in ['Draft', 'PendingReview']
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'actualValue', 'details', 'note', 'evaluationStatus', 'recordStatus',
+              'submittedBy', 'submittedByEmail', 'submittedAt', 'returnedReason',
+              'updatedBy', 'updatedByEmail', 'updatedAt'
+            ])
+          )
+          // Action 2: Submit Draft / Returned for Review
+          || (
+            existing().recordStatus in ['Draft', 'Returned']
+            && incoming().recordStatus == 'PendingReview'
+            && incoming().submittedAt == request.time
+            && incoming().submittedBy == request.auth.uid
+            && incoming().returnedReason == null
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'recordStatus', 'submittedBy', 'submittedByEmail', 'submittedAt',
+              'returnedReason', 'updatedBy', 'updatedByEmail', 'updatedAt'
+            ])
+          )
+          // Action 3: Approve and finalize as Submitted
+          || (
+            existing().recordStatus in ['Draft', 'PendingReview']
+            && incoming().recordStatus == 'Submitted'
+            && incoming().reviewedAt == request.time
+            && incoming().reviewedBy == request.auth.uid
+            && incoming().returnedReason == null
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'recordStatus', 'submittedBy', 'submittedByEmail', 'submittedAt',
+              'reviewedBy', 'reviewedByEmail', 'reviewedAt', 'returnedReason',
+              'updatedBy', 'updatedByEmail', 'updatedAt'
+            ])
+          )
+          // Action 4: Return for Revision (Requires non-empty returnedReason)
+          || (
+            existing().recordStatus in ['PendingReview', 'Submitted']
+            && incoming().recordStatus == 'Returned'
+            && incoming().reviewedAt == request.time
+            && incoming().reviewedBy == request.auth.uid
+            && incoming().returnedReason is string
+            && incoming().returnedReason.size() >= 3
+            && incoming().returnedReason.size() <= 500
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'recordStatus', 'reviewedBy', 'reviewedByEmail', 'reviewedAt',
+              'returnedReason', 'updatedBy', 'updatedByEmail', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // 18. Excel Import Batches (Admin Only + Closed Year Lock)
+    match /performance_import_batches/{batchId} {
+      allow get: if isVerifiedUser() && isValidId(batchId) && isAdmin();
+      allow list: if isAdmin() && existing().batchId is string;
+
+      allow create: if isVerifiedUser()
+        && isValidId(batchId)
+        && isValidPerformanceImportBatch(incoming(), batchId)
+        && incoming().importedAt == request.time
+        && incoming().completedAt == request.time
+        && incoming().importedBy == request.auth.uid
+        && isAdmin()
+        && isAcademicYearWritable(incoming().academicYearId);
+
+      allow update: if isVerifiedUser()
+        && isValidId(batchId)
+        && isValidPerformanceImportBatch(incoming(), batchId)
+        && incoming().batchId == existing().batchId
+        && incoming().academicYearId == existing().academicYearId
+        && incoming().academicYearBE == existing().academicYearBE
+        && incoming().importMode == existing().importMode
+        && incoming().targetLevel == existing().targetLevel
+        && incoming().fileName == existing().fileName
+        && incoming().worksheetName == existing().worksheetName
+        && incoming().fileStoragePath == existing().fileStoragePath
+        && incoming().totalRows == existing().totalRows
+        && incoming().validRows == existing().validRows
+        && incoming().warningRows == existing().warningRows
+        && incoming().invalidRows == existing().invalidRows
+        && incoming().importedBy == existing().importedBy
+        && incoming().importedByEmail == existing().importedByEmail
+        && incoming().importedAt == existing().importedAt
+        && incoming().completedAt == request.time
+        && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'importedRows', 'failedRows', 'importStatus', 'completedAt'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // 19. Excel Import Rows (Immutable Audit Trail, Admin Only)
+    match /performance_import_rows/{importRowId} {
+      allow get: if isVerifiedUser() && isValidCompositeId(importRowId) && isAdmin();
+      allow list: if isAdmin() && existing().batchId is string;
+
+      allow create: if isVerifiedUser()
+        && isValidCompositeId(importRowId)
+        && isValidPerformanceImportRow(incoming(), importRowId)
+        && incoming().createdAt == request.time
+        && incoming().createdBy == request.auth.uid
+        && isAdmin()
+        && exists(/databases/$(database)/documents/performance_import_batches/$(incoming().batchId));
+
+      allow update, delete: if false;
+    }
+
+    // 20. Performance Change & Workflow Logs (Immutable Append-Only, Admin Only)
+    match /performance_change_logs/{logId} {
+      allow get: if isVerifiedUser() && isValidId(logId) && isAdmin();
+      allow list: if isAdmin() && existing().changedBy is string;
+
+      allow create: if isVerifiedUser()
+        && isValidId(logId)
+        && isValidPerformanceChangeLog(incoming(), logId)
+        && incoming().changedAt == request.time
+        && isAdmin();
+
+      allow update, delete: if false;
+    }
+
+    // 21. Excel Column Mapping Templates (Admin Only)
+    match /performance_import_templates/{templateId} {
+      allow get: if isVerifiedUser() && isValidId(templateId) && isAdmin();
+      allow list: if isAdmin() && existing().templateName is string;
+
+      allow create: if isVerifiedUser()
+        && isValidId(templateId)
+        && isValidPerformanceImportTemplate(incoming(), templateId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().createdBy == request.auth.uid
+        && isAdmin();
+
+      allow update: if isVerifiedUser()
+        && isValidId(templateId)
+        && isValidPerformanceImportTemplate(incoming(), templateId)
+        && incoming().templateId == existing().templateId
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'templateName', 'importMode', 'level', 'columnMapping', 'worksheetName', 'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedUser()
+        && isValidId(templateId)
+        && isAdmin();
+    }
+
+    // 22. Reporting Periods (Future-Ready Optional Sub-Annual Periods)
+    match /performance_reporting_periods/{periodId} {
+      allow get: if isValidId(periodId) && (isAdmin() || hasActiveUserDoc());
+      allow list: if (isAdmin() || hasActiveUserDoc()) && existing().academicYearId is string;
+
+      allow create: if isVerifiedUser()
+        && isValidId(periodId)
+        && isValidPerformanceReportingPeriod(incoming(), periodId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().createdBy == request.auth.uid
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin()
+        && isAcademicYearWritable(incoming().academicYearId);
+
+      allow update: if isVerifiedUser()
+        && isValidId(periodId)
+        && isValidPerformanceReportingPeriod(incoming(), periodId)
+        && incoming().periodId == existing().periodId
+        && incoming().academicYearId == existing().academicYearId
+        && incoming().academicYearBE == existing().academicYearBE
+        && incoming().periodType == existing().periodType
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin()
+        && isAcademicYearWritable(existing().academicYearId)
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'labelTh', 'sortOrder', 'isActive', 'updatedAt', 'updatedBy'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // ==================== MODULE 6 EVIDENCE COLLECTION RULES ====================
+
+    // 23. Evidence Categories (Dynamic Taxonomy — Soft Deactivate Only)
+    match /evidence_categories/{categoryId} {
+      allow get: if isValidId(categoryId) && (isAdmin() || hasActiveUserDoc());
+      allow list: if (isAdmin() || hasActiveUserDoc()) && existing().categoryName is string;
+
+      allow create: if isVerifiedUser()
+        && isValidId(categoryId)
+        && isValidEvidenceCategory(incoming(), categoryId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().createdBy == request.auth.uid
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin();
+
+      allow update: if isVerifiedUser()
+        && isValidId(categoryId)
+        && isValidEvidenceCategory(incoming(), categoryId)
+        && incoming().categoryId == existing().categoryId
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'categoryCode', 'categoryName', 'categoryNameEn', 'description',
+          'sortOrder', 'status', 'updatedBy', 'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // 24. Central Evidence Documents Repository (Scoped RBAC + Owner Level Immutable + Closed Year Lock)
+    match /evidence_documents/{evidenceId} {
+      allow get: if isValidId(evidenceId)
+        && (
+          canReadIndicatorTarget(existing())
+          || (
+            existing().level == 'UNIVERSITY'
+            && existing().status in ['Verified', 'Archived']
+            && hasActiveUserDoc()
+          )
+        );
+      allow list: if canReadIndicatorTarget(existing());
+
+      allow create: if isVerifiedUser()
+        && isValidId(evidenceId)
+        && isValidEvidenceDocument(incoming(), evidenceId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().createdBy == request.auth.uid
+        && incoming().updatedBy == request.auth.uid
+        && incoming().status in ['Draft', 'Submitted']
+        && isAdmin()
+        && isAcademicYearWritable(incoming().academicYearId)
+        && exists(/databases/$(database)/documents/evidence_categories/$(incoming().categoryId))
+        && (
+          incoming().level == 'UNIVERSITY'
+          || (
+            incoming().level == 'FACULTY'
+            && isFacultyActiveInYear(incoming().facultyId, incoming().academicYearId)
+          )
+          || (
+            incoming().level == 'CURRICULUM'
+            && isCurriculumActiveInYear(
+              incoming().curriculumId,
+              incoming().academicYearId,
+              incoming().facultyId
+            )
+          )
+        );
+
+      allow update: if isVerifiedUser()
+        && isValidId(evidenceId)
+        && isValidEvidenceDocument(incoming(), evidenceId)
+        && incoming().evidenceId == existing().evidenceId
+        && incoming().academicYearId == existing().academicYearId
+        && incoming().academicYearBE == existing().academicYearBE
+        && incoming().level == existing().level
+        && incoming().facultyId == existing().facultyId
+        && incoming().curriculumId == existing().curriculumId
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdByEmail == existing().createdByEmail
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin()
+        && isAcademicYearWritable(existing().academicYearId)
+        && (
+          // Action 1: Edit Metadata
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'evidenceCode', 'documentName', 'documentDescription', 'categoryId',
+            'ownerId', 'ownerEmail', 'documentDate', 'note',
+            'updatedBy', 'updatedByEmail', 'updatedAt'
+          ])
+          // Action 2: Switch or Advance Current Version Pointer
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'currentVersionId', 'currentVersionNumber', 'currentFileName',
+            'currentFileExtension', 'currentMimeType', 'currentFileSize',
+            'currentStoragePath', 'updatedBy', 'updatedByEmail', 'updatedAt'
+          ])
+          // Action 3: Submit Evidence for Verification
+          || (
+            existing().status in ['Draft', 'Returned']
+            && incoming().status == 'Submitted'
+            && incoming().submittedBy == request.auth.uid
+            && incoming().submittedAt == request.time
+            && incoming().returnReason == null
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'submittedBy', 'submittedByEmail', 'submittedAt',
+              'returnReason', 'updatedBy', 'updatedByEmail', 'updatedAt'
+            ])
+          )
+          // Action 4: Verify Evidence
+          || (
+            existing().status in ['Draft', 'Submitted']
+            && incoming().status == 'Verified'
+            && incoming().reviewedBy == request.auth.uid
+            && incoming().reviewedAt == request.time
+            && incoming().returnReason == null
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'submittedBy', 'submittedByEmail', 'submittedAt',
+              'reviewedBy', 'reviewedByEmail', 'reviewedAt', 'returnReason',
+              'updatedBy', 'updatedByEmail', 'updatedAt'
+            ])
+          )
+          // Action 5: Return Evidence with Mandatory Reason
+          || (
+            existing().status in ['Submitted', 'Verified']
+            && incoming().status == 'Returned'
+            && incoming().reviewedBy == request.auth.uid
+            && incoming().reviewedAt == request.time
+            && incoming().returnReason is string
+            && incoming().returnReason.size() >= 3
+            && incoming().returnReason.size() <= 500
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'reviewedBy', 'reviewedByEmail', 'reviewedAt',
+              'returnReason', 'updatedBy', 'updatedByEmail', 'updatedAt'
+            ])
+          )
+          // Action 6: Archive / Deactivate / Reactivate
+          || (
+            incoming().status in ['Archived', 'Inactive', 'Draft']
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'updatedBy', 'updatedByEmail', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // 25. Evidence Versions (Immutable Binary Metadata; Switch isCurrent Only)
+    match /evidence_versions/{versionId} {
+      allow get: if isValidId(versionId)
+        && (
+          canReadIndicatorTarget(existing())
+          || (
+            existing().level == 'UNIVERSITY'
+            && hasActiveUserDoc()
+            && exists(/databases/$(database)/documents/evidence_documents/$(existing().evidenceId))
+            && get(/databases/$(database)/documents/evidence_documents/$(existing().evidenceId)).data.status in ['Verified', 'Archived']
+          )
+        );
+      allow list: if canReadIndicatorTarget(existing());
+
+      allow create: if isVerifiedUser()
+        && isValidId(versionId)
+        && isValidEvidenceVersion(incoming(), versionId)
+        && incoming().uploadedAt == request.time
+        && incoming().uploadedBy == request.auth.uid
+        && isAdmin()
+        && isAcademicYearWritable(incoming().academicYearId)
+        && exists(/databases/$(database)/documents/evidence_documents/$(incoming().evidenceId));
+
+      allow update: if isVerifiedUser()
+        && isValidId(versionId)
+        && isValidEvidenceVersion(incoming(), versionId)
+        && incoming().versionId == existing().versionId
+        && incoming().evidenceId == existing().evidenceId
+        && incoming().academicYearId == existing().academicYearId
+        && incoming().level == existing().level
+        && incoming().facultyId == existing().facultyId
+        && incoming().curriculumId == existing().curriculumId
+        && incoming().versionNumber == existing().versionNumber
+        && incoming().fileName == existing().fileName
+        && incoming().fileExtension == existing().fileExtension
+        && incoming().mimeType == existing().mimeType
+        && incoming().fileSize == existing().fileSize
+        && incoming().storagePath == existing().storagePath
+        && incoming().checksum == existing().checksum
+        && incoming().changeNote == existing().changeNote
+        && incoming().uploadedBy == existing().uploadedBy
+        && incoming().uploadedByEmail == existing().uploadedByEmail
+        && incoming().uploadedAt == existing().uploadedAt
+        && isAdmin()
+        && isAcademicYearWritable(existing().academicYearId)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['isCurrent', 'status']);
+
+      allow delete: if false;
+    }
+
+    // 26. Evidence <-> Indicator Links (Many-to-Many, Soft Unlink Only)
+    match /evidence_indicator_links/{linkId} {
+      allow get: if isValidLongCompositeId(linkId) && canReadIndicatorTarget(existing());
+      allow list: if canReadIndicatorTarget(existing());
+
+      allow create: if isVerifiedUser()
+        && isValidLongCompositeId(linkId)
+        && isValidEvidenceIndicatorLink(incoming(), linkId)
+        && incoming().linkedAt == request.time
+        && incoming().linkedBy == request.auth.uid
+        && incoming().status == 'active'
+        && isAdmin()
+        && isAcademicYearWritable(incoming().academicYearId)
+        && exists(/databases/$(database)/documents/evidence_documents/$(incoming().evidenceId))
+        && exists(/databases/$(database)/documents/indicators/$(incoming().indicatorId));
+
+      allow update: if isVerifiedUser()
+        && isValidLongCompositeId(linkId)
+        && isValidEvidenceIndicatorLink(incoming(), linkId)
+        && incoming().linkId == existing().linkId
+        && incoming().evidenceId == existing().evidenceId
+        && incoming().indicatorId == existing().indicatorId
+        && incoming().academicYearId == existing().academicYearId
+        && incoming().level == existing().level
+        && incoming().facultyId == existing().facultyId
+        && incoming().curriculumId == existing().curriculumId
+        && isAdmin()
+        && isAcademicYearWritable(existing().academicYearId)
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'unlinkedBy', 'unlinkedAt', 'linkedBy', 'linkedByEmail', 'linkedAt', 'isCrossLevel'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // 27. Evidence <-> Performance Record Links (Many-to-Many, Deterministic ID, Soft Unlink Only)
+    match /evidence_performance_links/{linkId} {
+      allow get: if isValidLongCompositeId(linkId) && canReadIndicatorTarget(existing());
+      allow list: if canReadIndicatorTarget(existing());
+
+      allow create: if isVerifiedUser()
+        && isValidLongCompositeId(linkId)
+        && isValidEvidencePerformanceLink(incoming(), linkId)
+        && incoming().linkedAt == request.time
+        && incoming().linkedBy == request.auth.uid
+        && incoming().status == 'active'
+        && isAdmin()
+        && isAcademicYearWritable(incoming().academicYearId)
+        && exists(/databases/$(database)/documents/evidence_documents/$(incoming().evidenceId))
+        && exists(/databases/$(database)/documents/performance_records/$(incoming().recordId));
+
+      allow update: if isVerifiedUser()
+        && isValidLongCompositeId(linkId)
+        && isValidEvidencePerformanceLink(incoming(), linkId)
+        && incoming().linkId == existing().linkId
+        && incoming().evidenceId == existing().evidenceId
+        && incoming().recordId == existing().recordId
+        && incoming().academicYearId == existing().academicYearId
+        && incoming().level == existing().level
+        && incoming().facultyId == existing().facultyId
+        && incoming().curriculumId == existing().curriculumId
+        && incoming().indicatorId == existing().indicatorId
+        && isAdmin()
+        && isAcademicYearWritable(existing().academicYearId)
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'unlinkedBy', 'unlinkedAt', 'linkedBy', 'linkedByEmail', 'linkedAt', 'isCrossLevel'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // 28. Evidence Reviews (Immutable Verification History)
+    match /evidence_reviews/{reviewId} {
+      allow get: if isValidId(reviewId) && canReadIndicatorTarget(existing());
+      allow list: if canReadIndicatorTarget(existing());
+
+      allow create: if isVerifiedUser()
+        && isValidId(reviewId)
+        && isValidEvidenceReview(incoming(), reviewId)
+        && incoming().reviewDate == request.time
+        && isAdmin()
+        && exists(/databases/$(database)/documents/evidence_documents/$(incoming().evidenceId));
+
+      allow update, delete: if false;
+    }
+
+    // 29. Evidence Change & Access Audit Logs (Immutable Append-Only)
+    match /evidence_change_logs/{logId} {
+      allow get: if isVerifiedUser() && isValidId(logId) && isAdmin();
+      allow list: if isAdmin() && existing().changedBy is string;
+
+      allow create: if isVerifiedUser()
+        && isValidId(logId)
+        && isValidEvidenceChangeLog(incoming(), logId)
+        && incoming().changedAt == request.time
+        && (
+          isAdmin()
+          || (hasActiveUserDoc() && incoming().action == 'DOWNLOAD')
+        );
+
+      allow update, delete: if false;
+    }
+
+    // 30. Evidence System Configuration (Allowed File Types & Max File Size)
+    match /evidence_system_config/{configId} {
+      allow get: if isValidId(configId) && (isAdmin() || hasActiveUserDoc());
+      allow list: if (isAdmin() || hasActiveUserDoc()) && existing().configId is string;
+
+      allow create: if isVerifiedUser()
+        && configId == 'default'
+        && isValidEvidenceSystemConfig(incoming(), configId)
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin();
+
+      allow update: if isVerifiedUser()
+        && configId == 'default'
+        && isValidEvidenceSystemConfig(incoming(), configId)
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin();
+
+      allow delete: if false;
+    }
+
+    // 31. Per-Indicator Evidence Requirement Policy (Defaults to OPTIONAL when absent)
+    match /evidence_indicator_requirements/{indicatorId} {
+      allow get: if isValidId(indicatorId) && (isAdmin() || hasActiveUserDoc());
+      allow list: if (isAdmin() || hasActiveUserDoc()) && existing().indicatorId is string;
+
+      allow create: if isVerifiedUser()
+        && isValidId(indicatorId)
+        && isValidEvidenceIndicatorRequirement(incoming(), indicatorId)
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin()
+        && exists(/databases/$(database)/documents/indicators/$(indicatorId));
+
+      allow update: if isVerifiedUser()
+        && isValidId(indicatorId)
+        && isValidEvidenceIndicatorRequirement(incoming(), indicatorId)
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin();
+
+      allow delete: if false;
+    }
+
+    // ==================== MODULE 7 PUBLICATION ANALYTICS HELPERS ====================
+
+    function isValidPublicationCategory(data, categoryId) {
+      return data.keys().hasAll([
+          'categoryId', 'categoryCode', 'categoryName', 'categoryNameEn',
+          'description', 'sortOrder', 'status',
+          'createdBy', 'createdAt', 'updatedBy', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'categoryId', 'categoryCode', 'categoryName', 'categoryNameEn',
+          'description', 'sortOrder', 'status',
+          'createdBy', 'createdAt', 'updatedBy', 'updatedAt'
+        ])
+        && data.categoryId == categoryId
+        && isValidId(data.categoryId)
+        && data.categoryCode is string
+        && data.categoryCode.size() >= 1
+        && data.categoryCode.size() <= 32
+        && data.categoryCode.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.categoryName is string
+        && data.categoryName.size() >= 1
+        && data.categoryName.size() <= 150
+        && data.categoryNameEn is string
+        && data.categoryNameEn.size() <= 150
+        && data.description is string
+        && data.description.size() <= 500
+        && data.sortOrder is int
+        && data.sortOrder >= 0
+        && data.sortOrder <= 9999
+        && data.status in ['active', 'inactive']
+        && data.createdBy is string
+        && data.createdBy.size() >= 1
+        && data.createdBy.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedBy is string
+        && data.updatedBy.size() >= 1
+        && data.updatedBy.size() <= 128
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAcademicPublication(data, publicationId) {
+      return data.keys().hasAll([
+          'publicationId', 'canonicalKey', 'title', 'categoryId',
+          'academicYearId', 'academicYearBE', 'facultyIds', 'curriculumIds',
+          'authors', 'venue', 'doiOrReference', 'status',
+          'createdBy', 'createdByEmail', 'createdAt',
+          'updatedBy', 'updatedByEmail', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'publicationId', 'canonicalKey', 'title', 'categoryId',
+          'academicYearId', 'academicYearBE', 'facultyIds', 'curriculumIds',
+          'authors', 'venue', 'doiOrReference', 'status',
+          'createdBy', 'createdByEmail', 'createdAt',
+          'updatedBy', 'updatedByEmail', 'updatedAt'
+        ])
+        && data.publicationId == publicationId
+        && isValidId(data.publicationId)
+        && data.canonicalKey is string
+        && data.canonicalKey.size() >= 3
+        && data.canonicalKey.size() <= 200
+        && data.title is string
+        && data.title.size() >= 2
+        && data.title.size() <= 400
+        && isValidId(data.categoryId)
+        && isValidYearId(data.academicYearId)
+        && isValidYearNumber(data.academicYearBE)
+        && isValidScopeArray(data.facultyIds, 10)
+        && data.facultyIds.size() >= 1
+        && isValidScopeArray(data.curriculumIds, 10)
+        && data.authors is string
+        && data.authors.size() >= 1
+        && data.authors.size() <= 500
+        && data.venue is string
+        && data.venue.size() <= 300
+        && data.doiOrReference is string
+        && data.doiOrReference.size() <= 200
+        && data.status in ['active', 'inactive']
+        && data.createdBy is string
+        && data.createdBy.size() >= 1
+        && data.createdBy.size() <= 128
+        && isValidEmail(data.createdByEmail)
+        && data.createdAt is timestamp
+        && data.updatedBy is string
+        && data.updatedBy.size() >= 1
+        && data.updatedBy.size() <= 128
+        && isValidEmail(data.updatedByEmail)
+        && data.updatedAt is timestamp;
+    }
+
+    function canReadPublication(data) {
+      return isAdmin()
+        || isActiveUniversityExecutive()
+        || (
+          hasActiveUserDoc()
+          && getUserDoc().role == 'facultyExecutive'
+          && data.facultyIds.hasAny(getUserDoc().facultyIds)
+        )
+        || (
+          hasActiveUserDoc()
+          && getUserDoc().role == 'curriculumExecutive'
+          && data.curriculumIds.hasAny(getUserDoc().curriculumIds)
+        );
+    }
+
+    // 32. Publication Categories (Dynamic Master for Research & Publication Analytics)
+    match /publication_categories/{categoryId} {
+      allow get: if isValidId(categoryId) && (isAdmin() || hasActiveUserDoc());
+      allow list: if (isAdmin() || hasActiveUserDoc()) && existing().categoryId is string;
+
+      allow create: if isVerifiedUser()
+        && isValidId(categoryId)
+        && isValidPublicationCategory(incoming(), categoryId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().createdBy == request.auth.uid
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin();
+
+      allow update: if isVerifiedUser()
+        && isValidId(categoryId)
+        && isValidPublicationCategory(incoming(), categoryId)
+        && incoming().categoryId == existing().categoryId
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'categoryCode', 'categoryName', 'categoryNameEn', 'description',
+          'sortOrder', 'status', 'updatedBy', 'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // 33. Academic Publications (Deduplicated Research & Academic Works)
+    match /academic_publications/{publicationId} {
+      allow get: if isValidId(publicationId) && canReadPublication(existing());
+      allow list: if canReadPublication(existing());
+
+      allow create: if isVerifiedUser()
+        && isValidId(publicationId)
+        && isValidAcademicPublication(incoming(), publicationId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().createdBy == request.auth.uid
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin()
+        && isAcademicYearWritable(incoming().academicYearId)
+        && exists(/databases/$(database)/documents/publication_categories/$(incoming().categoryId));
+
+      allow update: if isVerifiedUser()
+        && isValidId(publicationId)
+        && isValidAcademicPublication(incoming(), publicationId)
+        && incoming().publicationId == existing().publicationId
+        && incoming().academicYearId == existing().academicYearId
+        && incoming().academicYearBE == existing().academicYearBE
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdByEmail == existing().createdByEmail
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().updatedBy == request.auth.uid
+        && isAdmin()
+        && isAcademicYearWritable(existing().academicYearId)
+        && exists(/databases/$(database)/documents/publication_categories/$(incoming().categoryId))
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'canonicalKey', 'title', 'categoryId', 'facultyIds', 'curriculumIds',
+          'authors', 'venue', 'doiOrReference', 'status',
+          'updatedBy', 'updatedByEmail', 'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // ==================== MODULE 8 VALIDATION BLUEPRINTS ====================
+
+    function isValidSystemSettings(data, settingId) {
+      return data.keys().hasAll([
+          'settingId', 'systemName', 'systemDescription', 'universityName',
+          'universityNameEn', 'defaultLanguage', 'dateFormat', 'academicYearFormat',
+          'timeZone', 'defaultReportFormat', 'defaultPageOrientation',
+          'reportHeaderText', 'reportFooterText', 'universityLogoUrl',
+          'defaultReportingPeriod', 'exportFileNamePattern',
+          'notifyOnSubmit', 'notifyOnVerify', 'notifyOnReturn',
+          'notifyOnYearClosure', 'notifyAdminAlerts',
+          'requireReasonOnReopen', 'requireDuplicateCheck',
+          'updatedBy', 'updatedByEmail', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'settingId', 'systemName', 'systemDescription', 'universityName',
+          'universityNameEn', 'defaultLanguage', 'dateFormat', 'academicYearFormat',
+          'timeZone', 'defaultReportFormat', 'defaultPageOrientation',
+          'reportHeaderText', 'reportFooterText', 'universityLogoUrl',
+          'defaultReportingPeriod', 'exportFileNamePattern',
+          'notifyOnSubmit', 'notifyOnVerify', 'notifyOnReturn',
+          'notifyOnYearClosure', 'notifyAdminAlerts',
+          'requireReasonOnReopen', 'requireDuplicateCheck',
+          'updatedBy', 'updatedByEmail', 'updatedAt'
+        ])
+        && data.settingId == settingId
+        && data.systemName is string && data.systemName.size() >= 1 && data.systemName.size() <= 150
+        && data.systemDescription is string && data.systemDescription.size() <= 500
+        && data.universityName is string && data.universityName.size() >= 1 && data.universityName.size() <= 200
+        && data.universityNameEn is string && data.universityNameEn.size() <= 200
+        && data.defaultLanguage in ['th', 'en']
+        && data.dateFormat in ['DD/MM/BBBB', 'D MMM BBBB', 'YYYY-MM-DD']
+        && data.academicYearFormat in ['BE_YYYY']
+        && data.timeZone is string && data.timeZone.size() >= 1 && data.timeZone.size() <= 64
+        && data.defaultReportFormat in ['EXCEL', 'PDF']
+        && data.defaultPageOrientation in ['portrait', 'landscape']
+        && data.reportHeaderText is string && data.reportHeaderText.size() <= 300
+        && data.reportFooterText is string && data.reportFooterText.size() <= 300
+        && data.universityLogoUrl is string && data.universityLogoUrl.size() <= 500
+        && data.defaultReportingPeriod is string && data.defaultReportingPeriod.size() <= 64
+        && data.exportFileNamePattern is string && data.exportFileNamePattern.size() >= 1 && data.exportFileNamePattern.size() <= 120
+        && data.notifyOnSubmit is bool
+        && data.notifyOnVerify is bool
+        && data.notifyOnReturn is bool
+        && data.notifyOnYearClosure is bool
+        && data.notifyAdminAlerts is bool
+        && data.requireReasonOnReopen is bool
+        && data.requireDuplicateCheck is bool
+        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128
+        && isValidEmail(data.updatedByEmail)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRolePermission(data, roleId) {
+      return data.keys().hasAll([
+          'roleId', 'displayNameTH', 'displayNameEN', 'description',
+          'scopeType', 'permissions', 'isActive',
+          'updatedBy', 'updatedByEmail', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'roleId', 'displayNameTH', 'displayNameEN', 'description',
+          'scopeType', 'permissions', 'isActive',
+          'updatedBy', 'updatedByEmail', 'updatedAt'
+        ])
+        && data.roleId == roleId
+        && data.roleId in ['admin', 'universityExecutive', 'facultyExecutive', 'curriculumExecutive']
+        && data.displayNameTH is string && data.displayNameTH.size() >= 1 && data.displayNameTH.size() <= 120
+        && data.displayNameEN is string && data.displayNameEN.size() >= 1 && data.displayNameEN.size() <= 120
+        && data.description is string && data.description.size() <= 400
+        && data.scopeType in ['ALL', 'UNIVERSITY', 'FACULTY', 'CURRICULUM']
+        && data.permissions is list
+        && data.permissions.size() <= 20
+        && data.permissions.hasOnly([
+          'View', 'Create', 'Edit', 'Delete', 'Submit', 'Verify', 'Return',
+          'Approve', 'Export', 'ManageUsers', 'ManageConfiguration',
+          'ManageAcademicYears', 'ViewAuditLogs'
+        ])
+        && data.isActive is bool
+        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128
+        && isValidEmail(data.updatedByEmail)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidReportExportHistory(data, exportId) {
+      return data.keys().hasAll([
+          'exportId', 'reportType', 'reportTitle', 'academicYearId',
+          'scopeSummary', 'filtersJson', 'fileFormat', 'orientation',
+          'fileName', 'rowCount', 'status', 'generatedByUid',
+          'generatedByName', 'generatedByEmail', 'generatedByRole', 'generatedAt'
+        ])
+        && data.keys().hasOnly([
+          'exportId', 'reportType', 'reportTitle', 'academicYearId',
+          'scopeSummary', 'filtersJson', 'fileFormat', 'orientation',
+          'fileName', 'rowCount', 'status', 'generatedByUid',
+          'generatedByName', 'generatedByEmail', 'generatedByRole', 'generatedAt'
+        ])
+        && data.exportId == exportId
+        && data.reportType in [
+          'university-executive', 'faculty-performance', 'curriculum-performance',
+          'comparative', 'research-publication', 'evidence-completeness', 'historical'
+        ]
+        && data.reportTitle is string && data.reportTitle.size() >= 1 && data.reportTitle.size() <= 250
+        && data.academicYearId is string && data.academicYearId.size() >= 1 && data.academicYearId.size() <= 64
+        && data.scopeSummary is string && data.scopeSummary.size() >= 1 && data.scopeSummary.size() <= 300
+        && data.filtersJson is string && data.filtersJson.size() <= 3000
+        && data.fileFormat in ['EXCEL', 'PDF', 'PRINT_HTML']
+        && data.orientation in ['portrait', 'landscape', 'n/a']
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 200
+        && data.rowCount is int && data.rowCount >= 0 && data.rowCount <= 500000
+        && data.status in ['COMPLETED', 'FAILED']
+        && isValidId(data.generatedByUid)
+        && data.generatedByName is string && data.generatedByName.size() >= 1 && data.generatedByName.size() <= 150
+        && isValidEmail(data.generatedByEmail)
+        && data.generatedByRole in ['admin', 'universityExecutive', 'facultyExecutive', 'curriculumExecutive']
+        && data.generatedAt is timestamp;
+    }
+
+    function isValidBackupHistory(data, backupId) {
+      return data.keys().hasAll([
+          'backupId', 'operationType', 'scopeSummary', 'collectionsIncluded',
+          'totalDocuments', 'evidenceFilesVerified', 'evidenceMissingCount',
+          'snapshotChecksum', 'fileName', 'status', 'notes',
+          'performedByUid', 'performedByEmail', 'performedAt'
+        ])
+        && data.keys().hasOnly([
+          'backupId', 'operationType', 'scopeSummary', 'collectionsIncluded',
+          'totalDocuments', 'evidenceFilesVerified', 'evidenceMissingCount',
+          'snapshotChecksum', 'fileName', 'status', 'notes',
+          'performedByUid', 'performedByEmail', 'performedAt'
+        ])
+        && data.backupId == backupId
+        && data.operationType in ['BACKUP', 'RESTORE_DRY_RUN', 'RESTORE_EXECUTED']
+        && data.scopeSummary is string && data.scopeSummary.size() >= 1 && data.scopeSummary.size() <= 300
+        && data.collectionsIncluded is list
+        && data.collectionsIncluded.size() >= 1 && data.collectionsIncluded.size() <= 50
+        && data.totalDocuments is int && data.totalDocuments >= 0
+        && data.evidenceFilesVerified is int && data.evidenceFilesVerified >= 0
+        && data.evidenceMissingCount is int && data.evidenceMissingCount >= 0
+        && data.snapshotChecksum is string && data.snapshotChecksum.size() >= 8 && data.snapshotChecksum.size() <= 128
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 200
+        && data.status in ['COMPLETED', 'COMPLETED_WITH_WARNINGS', 'FAILED']
+        && data.notes is string && data.notes.size() <= 1000
+        && isValidId(data.performedByUid)
+        && isValidEmail(data.performedByEmail)
+        && data.performedAt is timestamp;
+    }
+
+    // 34. System Settings (Admin Writable, Active Users Readable for Report Metadata)
+    match /systemSettings/{settingId} {
+      allow get: if isValidId(settingId) && (isAdmin() || hasActiveUserDoc());
+      allow list: if (isAdmin() || hasActiveUserDoc()) && existing().settingId is string;
+
+      allow create: if isVerifiedUser()
+        && isValidId(settingId)
+        && isValidSystemSettings(incoming(), settingId)
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time
+        && isAdmin();
+
+      allow update: if isVerifiedUser()
+        && isValidId(settingId)
+        && isValidSystemSettings(incoming(), settingId)
+        && incoming().settingId == existing().settingId
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time
+        && isAdmin();
+
+      allow delete: if false;
+    }
+
+    // 35. Role & Permission Matrix Configuration (Admin Writable, Active Users Readable)
+    match /rolePermissions/{roleId} {
+      allow get: if isValidId(roleId) && (isAdmin() || hasActiveUserDoc());
+      allow list: if (isAdmin() || hasActiveUserDoc()) && existing().roleId is string;
+
+      allow create: if isVerifiedUser()
+        && isValidId(roleId)
+        && isValidRolePermission(incoming(), roleId)
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time
+        && isAdmin();
+
+      allow update: if isVerifiedUser()
+        && isValidId(roleId)
+        && isValidRolePermission(incoming(), roleId)
+        && incoming().roleId == existing().roleId
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time
+        && isAdmin();
+
+      allow delete: if false;
+    }
+
+    // 36. Immutable Report Export History (Scoped to Owner or Admin)
+    match /reportExportHistory/{exportId} {
+      allow get: if isVerifiedUser()
+        && isValidId(exportId)
+        && (
+          isAdmin()
+          || (hasActiveUserDoc() && existing().generatedByUid == request.auth.uid)
+        );
+
+      allow list: if isAdmin()
+        || (hasActiveUserDoc() && existing().generatedByUid == request.auth.uid);
+
+      allow create: if isVerifiedUser()
+        && isValidId(exportId)
+        && (isAdmin() || hasActiveUserDoc())
+        && isValidReportExportHistory(incoming(), exportId)
+        && incoming().generatedByUid == request.auth.uid
+        && incoming().generatedAt == request.time;
+
+      allow update, delete: if false;
+    }
+
+    // 37. Immutable Backup & Restore History (Admin Only)
+    match /backupHistory/{backupId} {
+      allow get: if isVerifiedUser() && isValidId(backupId) && isAdmin();
+      allow list: if isAdmin() && existing().backupId is string;
+
+      allow create: if isVerifiedUser()
+        && isValidId(backupId)
+        && isAdmin()
+        && isValidBackupHistory(incoming(), backupId)
+        && incoming().performedByUid == request.auth.uid
+        && incoming().performedAt == request.time;
+
+      allow update, delete: if false;
+    }
+  }
+}

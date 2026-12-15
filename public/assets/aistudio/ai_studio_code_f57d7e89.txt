@@ -1,0 +1,197 @@
+Modify the existing project. Do not create a new project.
+(Note: Preserve the existing initialized React + TypeScript project template, dependencies, and build configuration, and build directly on top of it.)
+
+You are a senior frontend engineer and UI/UX designer. Build Module 1 — Foundation & UI Design for an internal university Curriculum Quality Monitoring web application.
+
+#### 1. Objective
+
+Create a polished, responsive React + TypeScript application foundation for a university executive dashboard that monitors curriculum quality at University, Faculty, and Curriculum levels.
+
+Take structural layout inspiration from the user-provided PlushPlan dashboard reference image:
+- A fixed left vertical navigation sidebar.
+- A clean top header bar.
+- A balanced asymmetric two-column executive workspace (a main content area on the left for compact summary cards and data tables/charts, and a narrower right-hand summary panel for status counts, horizontal progress bars, and data-freshness notes).
+
+Adapt this structure into a professional academic analytics product. Do not copy the playful storybook texture, felt material, stitched borders, puffy clouds, flowers, or decorative elements literally.
+
+#### 2. Technology and constraints
+
+- Use the existing project's framework and build setup. Preserve React + TypeScript and existing config files.
+- Do not replace the framework or rebuild the project structure unnecessarily.
+- Do not add Firebase packages or configure Firebase in this module.
+- Do not add paid services, backend services, Cloud Functions, or API keys.
+- Use local sample/demo data only, clearly labeled as demonstration data.
+- Do not claim that sample data is live or connected to university systems.
+- Use a suitable chart library only if one is already installed. If none is installed, build clean, responsive CSS/SVG charts (such as horizontal bar comparisons and simple SVG line/trend charts) without adding heavy dependencies.
+- Keep components reusable and TypeScript types explicit.
+
+#### 3. Visual design
+
+Create a "Professional Academic Dashboard" visual system:
+
+- Primary colors: calm academic blue (`#1E40AF` / `#2563EB`) and soft teal/green (`#0F766E` / `#0D9488`).
+- Background: white cards (`#FFFFFF`) on a very light cool gray canvas (`#F8FAFC` / `#F1F5F9`).
+- Use restrained pastel accents for categories and status badges.
+- Use readable dark text (`#0F172A` / `#334155`) with WCAG-compliant contrast.
+- Configure a Thai-capable font stack such as `'Noto Sans Thai', 'Sarabun', system-ui, sans-serif` (load Google Fonts `Sarabun` or `Noto Sans Thai` cleanly in `index.html` if network fonts are standard in the template, with safe system fallbacks).
+- Use Buddhist Era (B.E.) academic-year labels consistently, for example `"ปีการศึกษา 2569"`.
+- Use subtle rounded corners (`8px`–`12px`), light borders (`1px solid #E2E8F0`), and restrained shadows.
+- Avoid excessive gradients, decorative clouds, flowers, fabric textures, or ornamental illustrations.
+- Avoid excessive nested cards and deeply nested panels.
+- Maintain clear hierarchy, generous spacing, and readable charts/tables.
+- Design desktop-first while ensuring clean responsive behavior on tablet and mobile.
+
+#### 4. Application shell
+
+Build a consistent application shell containing:
+
+**Left sidebar**
+- App identity text at top: `"Curriculum Quality Monitoring"`
+- Primary executive navigation items:
+  1. University Overview
+  2. Faculty Overview
+  3. Curriculum Profile
+  4. Curriculum Comparison
+- Preview / future-module navigation items (clearly badged as `"UI Preview"`):
+  5. Reports & Analytics (Planned: Module 7)
+  6. Data Management (Planned: Modules 3–5)
+  7. System Administration (Planned: Modules 2–4)
+
+For items 5–7, clicking them should either open a clean, honest "UI Preview — Scheduled for Future Module" informational screen explaining what will be built later, or remain visibly marked as preview without any fake operational buttons, fake export actions, or fake forms.
+
+**Top header**
+- Current page title and short contextual description.
+- Shared global Academic-year selector (`AcademicYearSelect`) with sample B.E. years (e.g., `2569`, `2568`, `2567`).
+- User profile area labeled `"Demo User"` (no fake login flow or auth modal).
+- A visible `"Demo data"` badge/indicator.
+
+**Synchronized Academic Year State**
+- Keep the selected academic year in shared React state across the application shell and all screens. If an academic-year selector is also shown inside a page filter bar, it must read and update the exact same shared state as the Top Header selector so there are never conflicting year selections.
+
+**Responsive behavior**
+- Sidebar collapses to a mobile navigation drawer or compact toggle menu on tablet/mobile.
+- Filters wrap or stack cleanly on narrow screens.
+- Tables remain usable on small screens through horizontal scrolling (`overflow-x-auto`) or responsive layout.
+- No unintended horizontal page overflow at desktop, tablet, or mobile viewport widths.
+
+#### 5. Main screen shells
+
+Create these four executive screens:
+
+**A. University Overview**
+- Page heading: `"ภาพรวมคุณภาพหลักสูตรระดับมหาวิทยาลัย"`
+- Filters: Academic Year (synced) and Faculty focus filter.
+- Summary metrics (4 compact cards): number of faculties, number of curricula, number of instructors, number of students (explicitly labeled as independent sample figures).
+- Indicator status summary panel with clearly labeled categories (`มีข้อมูล`, `ค่าเป็น 0`, `ขาดข้อมูล`, `รอดำเนินการ`, `ไม่เกี่ยวข้อง`).
+- Actual-versus-target overview using sample data (displayed side-by-side without a universal formula).
+- Historical trend chart across B.E. academic years using sample data.
+- A data freshness/source area (`DataSourceNote`) displaying `"ข้อมูลตัวอย่าง — ยังไม่ได้เชื่อมต่อแหล่งข้อมูลจริง"`.
+
+**B. Faculty Overview**
+- Page heading: `"ภาพรวมคุณภาพหลักสูตรระดับคณะ"`
+- Faculty selector and Academic-year selector (synced).
+- Faculty summary metrics (independent sample figures for the selected faculty and year).
+- A readable curriculum table (`ResponsiveDataTable`) with curriculum code, curriculum name, selected indicator values, and data status (`StatusBadge`).
+- A compact visual comparison chart (e.g., horizontal bars) using sample data.
+- Clearly identify all figures as demo data.
+
+**C. Curriculum Profile**
+- Page heading: `"ข้อมูลคุณภาพหลักสูตร"`
+- Curriculum selector and Academic-year selector (synced).
+- Curriculum identity header showing curriculum code, curriculum name, faculty name, and selected B.E. academic year.
+- Five working tabs:
+  1. Overview
+  2. Faculty & Students
+  3. Quality Indicators
+  4. Performance Trend
+  5. Data Sources
+- Populate with limited, coherent sample data.
+- Clearly distinguish `0` (verified zero) from `missing` (no data supplied), `pending`, and `not_applicable`.
+
+**D. Curriculum Comparison**
+- Page heading: `"เปรียบเทียบคุณภาพหลักสูตร"`
+- UI controls to select 2–5 curricula (within the same faculty or across faculties).
+- Academic-year selector (synced) and Indicator selector.
+- Side-by-side comparison chart (showing Actual and Target where defined, or "ไม่ระบุเป้าหมาย" when no target exists) and a detailed comparison table.
+- Clearly label all data as sample/demo data.
+- Strictly do NOT calculate or display an overall quality score or curriculum ranking.
+- Enforce selection rules: show a helpful `EmptyState` prompt when fewer than 2 curricula are selected, and disable/prevent selecting more than 5 curricula with a clear message.
+
+#### 6. Shared filters and UI components
+
+Create explicit, reusable TypeScript components:
+
+- `AcademicYearSelect`
+- `FacultySelect`
+- `CurriculumSelect`
+- `IndicatorSelect`
+- `SummaryMetric`
+- `StatusBadge` (supporting all 5 statuses: `available`, `zero`, `missing`, `pending`, `not_applicable` — each with distinct pastel styling AND explicit Thai/English text label, never color alone)
+- `ActualTargetDisplay` (shows Actual and Target separately; shows `"ไม่ระบุเป้าหมาย"` when target is absent)
+- `DataSourceNote`
+- `EmptyState`
+- `LoadingState`
+- `ErrorState`
+- `ResponsiveDataTable`
+
+Filters must have working local UI state in this module (changing Academic Year, Faculty, Curriculum, or Indicator updates the displayed demo context immediately without pretending to query a backend database).
+
+#### 7. Sample data rules
+
+- Use fictional, clearly labeled demo records in a dedicated local data module (e.g., `src/data/demoData.ts`).
+- Use consistent numeric B.E. academic-year values (`2567`, `2568`, `2569`).
+- Include explicit examples of `available`, `zero` (`0`), `missing`, `pending`, and `not_applicable` data across indicators/curricula. Never convert `missing` to `0`.
+- Use realistic but explicitly fictional faculty and curriculum names (e.g., คณะวิทยาศาสตร์และเทคโนโลยีประยุกต์, คณะบริหารธุรกิจดิจิทัล, คณะวิศวกรรมศาสตร์และนวัตกรรม).
+- Do not include personal information, real emails, or real instructor identities.
+- Do not calculate University or Faculty aggregates by summing or averaging curriculum values, because the aggregation policy has not yet been approved.
+- Define all University-level and Faculty-level aggregate demo numbers as independent sample values, and label them accordingly.
+
+#### 8. Navigation and interaction
+
+- Sidebar navigation switches cleanly between the four executive screen shells and the `"UI Preview"` informational state for items 5–7.
+- Academic-year, faculty, curriculum, and indicator filters respond immediately to user input.
+- Curriculum Profile tabs switch content cleanly.
+- Curriculum Comparison enforces minimum 2 and maximum 5 selected curricula before rendering comparison charts/tables.
+- Any not-yet-implemented action must be visibly disabled or clearly identified as a `"UI Preview"`. Do not create inert buttons that look operational.
+- Make `EmptyState`, `LoadingState`, and `ErrorState` visually testable: in addition to natural empty states (such as `< 2` curricula selected in Comparison), include a small, unobtrusive `"Demo State Preview"` segmented control (e.g., `Normal | Loading | Empty | Error`) in the demo toolbar or main content header so reviewers can inspect all three fallback states during Module 1 testing.
+
+#### 9. Accessibility and quality
+
+- Use semantic HTML (`<nav>`, `<header>`, `<main>`, `<table>`, proper `<label>` elements for all selects/controls).
+- Ensure keyboard focus rings are clearly visible.
+- Ensure sufficient color contrast across text, badges, and buttons.
+- Do not communicate status by color alone; always include descriptive text labels (and icons where helpful).
+- Keep typography and spacing consistent across all screens.
+- Avoid unnecessary animations.
+- Ensure the app builds cleanly without TypeScript errors and has no console errors or warnings.
+
+#### 10. Preserve and out of scope
+
+Preserve existing working project configuration and unrelated code.
+
+Out of scope for Module 1 (do not add fake implementations):
+- Firebase Authentication and Google Sign-In
+- Allowlist and role enforcement
+- Firestore database and Security Rules
+- Real Excel/CSV import
+- Real indicator or target management
+- Real calculations or automatic aggregation
+- Real PDF/Excel reports or exports
+- External system integration
+- AI features
+
+#### 11. Definition of Done
+
+Module 1 is implemented when:
+- The application starts successfully.
+- The shared layout and navigation are consistent.
+- All four executive screen shells are accessible through navigation.
+- Sidebar preview items (Reports & Analytics, Data Management, System Administration) are clearly marked as UI Preview without fake operational controls.
+- The UI follows the professional academic design direction inspired by the layout of the reference image without playful textures.
+- Thai text and B.E. academic-year labels display correctly.
+- Filters, tabs, comparison selection (2–5 rule), and UI state previews (`Normal / Loading / Empty / Error`) work locally as specified.
+- Demo data is clearly distinguished from real data, and `0` is clearly separated from `missing`.
+- Responsive layouts work at desktop, tablet, and mobile widths.
+- No unrelated existing features or project configuration have been rewritten.
+
+At the end of your response, summarize the files/components created or changed, identify any limitations, and provide concise manual test instructions. Do not claim the module is verified; the user must test it.

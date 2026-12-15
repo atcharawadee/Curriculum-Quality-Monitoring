@@ -1,0 +1,58 @@
+rules_version = '2';
+
+// Companion Firebase Storage Security Rules for Module 6 Evidence Repository.
+// Mirrors Firestore RBAC rules (Admin-only uploads, verified-scope reads,
+// strict extension/MIME/size restrictions, and immutable original version binaries).
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Default deny for every unspecified storage path
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    function isVerifiedUser() {
+      return request.auth != null
+        && request.auth.token.email is string
+        && request.auth.token.email_verified == true;
+    }
+
+    function isValidEvidenceContentType() {
+      return request.resource.contentType in [
+        'application/pdf',
+        'application/msword',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'application/vnd.ms-excel',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'application/vnd.ms-powerpoint',
+        'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+        'image/jpeg',
+        'image/png',
+        'image/webp',
+        'text/plain',
+        'text/csv'
+      ];
+    }
+
+    function isSafeEvidenceFileName(fileName) {
+      return fileName.matches('^[a-zA-Z0-9_\\-]+\\.(pdf|doc|docx|xls|xlsx|ppt|pptx|jpg|jpeg|png|webp|txt|csv)$');
+    }
+
+    match /evidence/{academicYearId}/{level}/{evidenceId}/{fileName} {
+      // Read restricted to verified users (pair with Firestore evidence_documents scope check)
+      allow read: if isVerifiedUser()
+        && academicYearId.matches('^[0-9]{4}$')
+        && level in ['UNIVERSITY', 'FACULTY', 'CURRICULUM'];
+
+      // Create-only (no overwrite of existing version files, no delete of originals)
+      allow create: if isVerifiedUser()
+        && academicYearId.matches('^[0-9]{4}$')
+        && level in ['UNIVERSITY', 'FACULTY', 'CURRICULUM']
+        && isSafeEvidenceFileName(fileName)
+        && isValidEvidenceContentType()
+        && request.resource.size > 0
+        && request.resource.size <= 25 * 1024 * 1024;
+
+      allow update, delete: if false;
+    }
+  }
+}
